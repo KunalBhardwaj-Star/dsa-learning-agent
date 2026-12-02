@@ -4,7 +4,17 @@ from datetime import datetime, timezone
 from typing import Dict, Any, Optional, Union
 from sqlalchemy.orm import Session
 
-from backend.db.models import User, Problem, Topic, ProblemTopic, UserSkill, Attempt, BanditParam, UserSolvedProblem
+from backend.db.models import (
+    User,
+    Problem,
+    Topic,
+    ProblemTopic,
+    UserSkill,
+    Attempt,
+    BanditParam,
+    UserSolvedProblem,
+    DifficultyLevel,
+)
 from app.ml.reward_engine import compute_composite_reward
 from app.ml.bandit import LinUCB
 
@@ -26,7 +36,6 @@ def get_consecutive_failures(
     )
 
     failures = 0
-
     for (success,) in attempts:
         if success:
             break
@@ -45,8 +54,11 @@ def record_problem_attempt(
     session: Session = None,
 ) -> Dict[str, Any]:
     """
-    Logs problem attempt, computes composite reward R_total, updates user skills & LinUCB parameters.
+    Logs problem attempt, computes difficulty & weak-topic-aware composite reward R_total,
+    updates user skills & LinUCB/Thompson posterior sufficient statistics.
     """
+    if session is None:
+        raise ValueError("Database session is required to record an attempt.")
 
     from backend.services.recommendation_service import get_user_context_vector
 
@@ -62,14 +74,13 @@ def record_problem_attempt(
             user = session.query(User).filter_by(leetcode_handle=str(user_id)).first()
 
     if not user:
-        user = session.query(User).first()
-
-    if not user:
         raise ValueError(f"User '{user_id}' not found.")
 
     problem = session.query(Problem).filter_by(frontend_question_id=frontend_question_id).first()
     if not problem:
         raise ValueError(f"Problem with frontend_question_id={frontend_question_id} not found.")
+
+    diff_str = problem.difficulty.value if hasattr(problem.difficulty, "value") else str(problem.difficulty)
 
     # 1. Compute user context vector BEFORE update
     context_info = get_user_context_vector(user, session)
@@ -83,7 +94,21 @@ def record_problem_attempt(
     )
     is_repeat = prev_attempt is not None
 
-    # 3. Compute Composite Learning Gain Reward
+    # 3. Fetch problem topics and current weakest topic skill for reward calculation
+    prob_topics = (
+        session.query(Topic)
+        .join(ProblemTopic, Topic.id == ProblemTopic.topic_id)
+        .filter(ProblemTopic.frontend_question_id == frontend_question_id)
+        .all()
+    )
+    topic_scores = []
+    for topic in prob_topics:
+        us = session.query(UserSkill).filter_by(user_id=user.id, topic_id=topic.id).first()
+        if us:
+            topic_scores.append(float(us.skill_score))
+    min_topic_skill = min(topic_scores) if topic_scores else None
+
+    # 4. Compute Composite Learning Gain Reward
     reward_dict = compute_composite_reward(
         success=success,
         time_spent_seconds=time_spent_seconds,
@@ -91,10 +116,12 @@ def record_problem_attempt(
         submission_count=submission_count,
         hints_used=hints_used,
         is_repeat=is_repeat,
+        difficulty=diff_str,
+        topic_skill=min_topic_skill,
     )
     r_total = reward_dict["r_total"]
 
-    # 4. Log attempt record in PostgreSQL
+    # 5. Log attempt record in PostgreSQL
     attempt = Attempt(
         user_id=user.id,
         frontend_question_id=frontend_question_id,
@@ -106,6 +133,7 @@ def record_problem_attempt(
     )
     session.add(attempt)
 
+    newly_solved = False
     if success:
         existing_sp = (
             session.query(UserSolvedProblem)
@@ -119,31 +147,31 @@ def record_problem_attempt(
                 source="PLATFORM_ATTEMPT",
             )
             session.add(sp)
+            newly_solved = True
+            user.total_solved = (user.total_solved or 0) + 1
+            if problem.difficulty == DifficultyLevel.EASY:
+                user.easy_solved = (user.easy_solved or 0) + 1
+            elif problem.difficulty == DifficultyLevel.MEDIUM:
+                user.medium_solved = (user.medium_solved or 0) + 1
+            elif problem.difficulty == DifficultyLevel.HARD:
+                user.hard_solved = (user.hard_solved or 0) + 1
 
-    # 5. Update user topic skills
-    prob_topics = (
-        session.query(Topic)
-        .join(ProblemTopic, Topic.id == ProblemTopic.topic_id)
-        .filter(ProblemTopic.frontend_question_id == frontend_question_id)
-        .all()
-    )
-
+    # 6. Difficulty-calibrated skill adjustment
     now = datetime.now(timezone.utc)
+    if success:
+        delta = 0.03 if diff_str == "Easy" else (0.05 if diff_str == "Medium" else 0.07)
+    else:
+        delta = -0.02 if diff_str in ("Easy", "Medium") else -0.015
+
     for topic in prob_topics:
         us = session.query(UserSkill).filter_by(user_id=user.id, topic_id=topic.id).first()
         if not us:
             us = UserSkill(user_id=user.id, topic_id=topic.id, skill_score=0.35)
             session.add(us)
-
-        # Skill adjustment
-        if success:
-            delta = 0.05
-        else:
-            delta = -0.02
-        us.skill_score = float(max(0.0, min(1.0, us.skill_score + delta)))
+        us.skill_score = float(max(0.05, min(0.98, us.skill_score + delta)))
         us.last_practiced_at = now
 
-    # 6. Retrieve LinUCB Bandit Params for this problem arm
+    # 7. Retrieve Bandit Params for this problem arm
     bp = session.query(BanditParam).filter_by(arm_id=frontend_question_id).first()
     if not bp:
         A_orig = np.eye(8, dtype=np.float64)
@@ -152,7 +180,7 @@ def record_problem_attempt(
         A_orig = np.asarray(bp.matrix_a, dtype=np.float64)
         b_orig = np.asarray(bp.vector_b, dtype=np.float64).reshape((8, 1))
 
-    # 7. Update LinUCB model parameters per SRS:
+    # 8. Update posterior sufficient statistics (A_a, b_a)
     linucb = LinUCB(d=8)
     updated_A, updated_b = linucb.update_arm(
         arm_id=frontend_question_id,
@@ -162,7 +190,6 @@ def record_problem_attempt(
         current_b=b_orig,
     )
 
-    # 8. Persist updated matrices in JSONB
     if not bp:
         bp = BanditParam(
             arm_id=frontend_question_id,
@@ -182,7 +209,9 @@ def record_problem_attempt(
         "user_id": str(user.id),
         "leetcode_handle": user.leetcode_handle,
         "frontend_question_id": frontend_question_id,
+        "difficulty": diff_str,
         "success": success,
+        "newly_solved": newly_solved,
         "reward": reward_dict,
         "updated_at": now.isoformat(),
     }

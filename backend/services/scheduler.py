@@ -26,12 +26,17 @@ def scheduled_leetcode_sync_job():
         logger.info(f"Running scheduled LeetCode sync job for {len(users)} registered users...")
 
         for user in users:
+            if not user.leetcode_handle or not user.leetcode_handle.strip():
+                continue
             try:
-                result = sync_leetcode_activity(username_or_id=user.leetcode_handle, session=db)
-                logger.info(
-                    f"Synced {user.leetcode_handle}: total_solved={result.get('total_solved')}, "
-                    f"contest_rating={result.get('contest_rating')}"
-                )
+                result = sync_leetcode_activity(username_or_id=user.id, session=db)
+                if result.get("status") == "success":
+                    logger.info(
+                        f"Synced {user.leetcode_handle}: total_solved={result.get('total_solved')}, "
+                        f"contest_rating={result.get('contest_rating')}, streak={result.get('current_streak')}"
+                    )
+                else:
+                    logger.warning(f"Sync skipped/failed for {user.leetcode_handle}: {result.get('message')}")
             except Exception as e:
                 logger.error(f"Error syncing {user.leetcode_handle}: {e}")
     finally:

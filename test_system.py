@@ -124,13 +124,25 @@ class TestProductionDSALearningAgent(unittest.TestCase):
         res_h = self.client.get("/health")
         self.assertEqual(res_h.status_code, 200)
 
+        # Authenticated endpoints require valid Bearer JWT
+        self.assertEqual(self.client.get("/users/me").status_code, 401)
+
+        from backend.services.auth_service import create_access_token
+        session = SessionLocal()
+        try:
+            user = session.query(User).filter_by(leetcode_handle="starbuggs").first()
+            token = create_access_token({"sub": str(user.id), "username": user.username, "email": user.email})
+        finally:
+            session.close()
+        headers = {"Authorization": f"Bearer {token}"}
+
         # Me endpoint
-        res_m = self.client.get("/users/me")
+        res_m = self.client.get("/users/me", headers=headers)
         self.assertEqual(res_m.status_code, 200)
         self.assertIn("leetcode_handle", res_m.json())
 
         # Next recommendation
-        res_r = self.client.post("/recommendations/next")
+        res_r = self.client.post("/recommendations/next", headers=headers)
         self.assertEqual(res_r.status_code, 200)
 
     def test_07_solved_problems_recommendation_filtering(self):
@@ -251,7 +263,7 @@ class TestProductionDSALearningAgent(unittest.TestCase):
             mock_resp = MagicMock()
             mock_resp.status_code = 500
 
-            with patch("requests.get", return_value=mock_resp):
+            with patch("requests.post", return_value=mock_resp):
                 res = sync_leetcode_catalog(session)
                 self.assertEqual(res["status"], "failed")
 

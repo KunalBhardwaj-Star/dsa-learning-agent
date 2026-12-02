@@ -10,16 +10,13 @@ from backend.db.database import SessionLocal, engine, verify_database_connection
 from backend.db.models import Base, Topic
 from backend.services.leetcode_sync import sync_leetcode_catalog
 
+from backend.services.topic_utils import CANONICAL_TOPICS
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("SeedDB")
 
-# Taxonomy topics array (used strictly for catalog initialization, not runtime logic)
-DEFAULT_TOPICS = [
-    "Arrays", "Strings", "Two Pointers", "Sliding Window",
-    "Hashing", "Stack", "Queue", "Linked List",
-    "Trees", "Binary Search", "Heap", "Graphs",
-    "Dynamic Programming", "Greedy", "Backtracking", "Bit Manipulation"
-]
+# Canonical taxonomy topics array (used strictly for catalog initialization, not runtime logic)
+DEFAULT_TOPICS = CANONICAL_TOPICS
 
 def init_and_seed_db():
     """Initializes tables and populates dynamic LeetCode catalog into PostgreSQL."""

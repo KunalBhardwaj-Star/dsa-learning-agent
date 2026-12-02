@@ -5,9 +5,12 @@ TAG_TO_TOPIC = {
     "simulation": "Arrays",
     "enumeration": "Arrays",
     "sorting": "Arrays",
-    "two-pointers": "Arrays",
-    "sliding-window": "Arrays",
+    # Two Pointers & Sliding Window
+    "two-pointers": "Two Pointers",
+    "sliding-window": "Sliding Window",
     "quickselect": "Arrays",
+    "counting": "Hashing",
+    "prefix-sum": "Arrays",
 
     # Strings
     "string": "Strings",

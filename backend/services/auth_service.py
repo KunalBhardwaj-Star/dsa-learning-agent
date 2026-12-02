@@ -12,9 +12,10 @@ from backend.db.models import User, EmailVerification, PasswordReset, RefreshTok
 
 SECRET_KEY = os.getenv("JWT_SECRET", "dsa-learning-agent-jwt-secret-key-production")
 ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "1440"))  # 24 hours default
+ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "1440"))
 REFRESH_TOKEN_EXPIRE_DAYS = int(os.getenv("REFRESH_TOKEN_EXPIRE_DAYS", "7"))
 DEFAULT_INITIAL_SKILL_SCORE = float(os.getenv("INITIAL_SKILL_SCORE", "0.35"))
+IS_PRODUCTION = os.getenv("ENV", "development").strip().lower() == "production"
 
 
 def hash_password(password: str) -> str:
@@ -35,10 +36,10 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 def generate_otp() -> str:
     return f"{random.randint(100000, 999999)}"
 
+
 def login_user(identifier: str, password: str, db: Session) -> Dict[str, Any]:
     identifier_clean = identifier.strip()
 
-    # Resolve user by email or username
     user = (
         db.query(User)
         .filter(
@@ -53,12 +54,15 @@ def login_user(identifier: str, password: str, db: Session) -> Dict[str, Any]:
     if not verify_password(password, user.password_hash):
         raise ValueError("Invalid username/email or password.")
 
-    # Generate JWT access token & persistent refresh token
+    if not user.is_email_verified:
+        raise ValueError("Email address is not verified. Please complete OTP verification first.")
+
     token_data = {"sub": str(user.id), "username": user.username, "email": user.email}
     access_token = create_access_token(data=token_data)
-    refresh_token = create_refresh_token(user_id=str(user.id), db=db)
+    refresh_token = create_refresh_token(user_id=user.id, db=db)
 
     return {
+        "status": "authenticated",
         "access_token": access_token,
         "refresh_token": refresh_token,
         "token_type": "bearer",
@@ -75,15 +79,12 @@ def login_user(identifier: str, password: str, db: Session) -> Dict[str, Any]:
 def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
     to_encode = data.copy()
     now = datetime.now(timezone.utc)
-    if expires_delta:
-        expire = now + expires_delta
-    else:
-        expire = now + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    expire = now + expires_delta if expires_delta else now + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     to_encode.update({"exp": expire, "iat": now})
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
 
 
-def create_refresh_token(user_id: str, db: Session) -> str:
+def create_refresh_token(user_id: Any, db: Session) -> str:
     token_str = secrets.token_urlsafe(64)
     expires_at = datetime.now(timezone.utc) + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
 
@@ -101,41 +102,40 @@ def register_user(email: str, username: str, password: str, db: Session) -> Dict
     email_clean = email.strip().lower()
     username_clean = username.strip()
 
-    # Check duplicate email
+    if len(password or "") < 6:
+        raise ValueError("Password must be at least 6 characters long.")
+
     if db.query(User).filter_by(email=email_clean).first():
         raise ValueError("An account with this email already exists.")
 
-    # Check duplicate username
     if db.query(User).filter_by(username=username_clean).first():
         raise ValueError("This username is already taken.")
 
-    # Create User
     user = User(
         email=email_clean,
         username=username_clean,
         password_hash=hash_password(password),
         is_email_verified=False,
-        leetcode_handle=username_clean,  # Default to username initially
+        leetcode_handle=None,
     )
     db.add(user)
     db.flush()
 
-    # DYNAMIC TOPIC INITIALIZATION: Query PostgreSQL topics dynamically
     topics = db.query(Topic).all()
+    now = datetime.now(timezone.utc)
     for topic in topics:
         db.add(
             UserSkill(
                 user_id=user.id,
                 topic_id=topic.id,
                 skill_score=DEFAULT_INITIAL_SKILL_SCORE,
-                last_practiced_at=datetime.now(timezone.utc),
+                last_practiced_at=now,
             )
         )
 
-    # Generate OTP Verification
     otp_code = generate_otp()
     v_token = secrets.token_hex(32)
-    expires_at = datetime.now(timezone.utc) + timedelta(minutes=15)
+    expires_at = now + timedelta(minutes=15)
 
     ev = EmailVerification(
         user_id=user.id,
@@ -147,15 +147,17 @@ def register_user(email: str, username: str, password: str, db: Session) -> Dict
     db.add(ev)
     db.commit()
 
-    return {
+    resp: Dict[str, Any] = {
         "status": "pending_verification",
         "user_id": str(user.id),
         "email": email_clean,
         "username": username_clean,
-        "otp_code": otp_code,
-        "verification_token": v_token,
-        "message": f"Verification OTP sent to {email_clean}. Please verify your account.",
+        "dev_mode": not IS_PRODUCTION,
+        "message": f"Verification OTP generated for {email_clean}. Please verify your account.",
     }
+    if not IS_PRODUCTION:
+        resp["otp_code"] = otp_code
+    return resp
 
 
 def verify_user_otp(email: str, otp_code: str, db: Session) -> Dict[str, Any]:
@@ -180,14 +182,13 @@ def verify_user_otp(email: str, otp_code: str, db: Session) -> Dict[str, Any]:
     if now > ev_expires:
         raise ValueError("Verification OTP code has expired. Please request a new one.")
 
-    # Mark OTP used & user verified
     ev.is_used = True
     user.is_email_verified = True
     db.commit()
 
     token_data = {"sub": str(user.id), "username": user.username, "email": user.email}
     access_token = create_access_token(data=token_data)
-    refresh_token = create_refresh_token(user_id=str(user.id), db=db)
+    refresh_token = create_refresh_token(user_id=user.id, db=db)
 
     return {
         "status": "verified",

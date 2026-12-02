@@ -60,6 +60,9 @@ class User(Base):
     medium_solved = Column(Integer, default=0)
     hard_solved = Column(Integer, default=0)
     total_solved = Column(Integer, default=0)
+    current_streak = Column(Integer, default=0)
+    total_active_days = Column(Integer, default=0)
+    last_synced_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
     email_verifications = relationship("EmailVerification", back_populates="user", cascade="all, delete-orphan")

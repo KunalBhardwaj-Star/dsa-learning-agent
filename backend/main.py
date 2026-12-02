@@ -5,16 +5,22 @@ import logging
 from contextlib import asynccontextmanager
 from typing import Optional, Dict, Any, List
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect, Depends, Header
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect, Depends, Header, Body
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
-from sqlalchemy import func
 import jwt
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from backend.db.database import get_db, SessionLocal, engine, ACTIVE_DATABASE_URL, verify_database_connection
+from backend.db.database import (
+    get_db,
+    SessionLocal,
+    engine,
+    ACTIVE_DATABASE_URL,
+    verify_database_connection,
+    ensure_schema_columns,
+)
 from backend.db.models import (
     Base,
     User,
@@ -27,6 +33,7 @@ from backend.db.models import (
     MockInterviewTranscript,
     DifficultyLevel,
     UserSolvedProblem,
+    InterviewStatus,
 )
 from backend.services.auth_service import (
     register_user,
@@ -37,7 +44,11 @@ from backend.services.auth_service import (
 )
 from backend.services.recommendation_service import recommend_next_problem, get_user_context_vector
 from backend.services.attempt_service import record_problem_attempt
-from backend.services.leetcode_sync import sync_leetcode_activity, sync_leetcode_catalog
+from backend.services.leetcode_sync import (
+    sync_leetcode_activity,
+    sync_leetcode_catalog,
+    import_solved_problems,
+)
 from backend.services.mock_interview_service import (
     create_mock_interview,
     generate_socratic_response,
@@ -50,16 +61,13 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("MainApp")
 
 
-# ------------------------------------------------------------------
-# FastAPI Lifespan (Replaces Deprecated Startup/Shutdown Events)
-# ------------------------------------------------------------------
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     verify_database_connection()
     logger.info(f"Initializing database tables on startup. Active DATABASE_URL: {ACTIVE_DATABASE_URL}")
     Base.metadata.create_all(bind=engine)
+    ensure_schema_columns()
 
-    # Seed initial taxonomy and catalog if database is fresh
     db = SessionLocal()
     try:
         topic_count = db.query(Topic).count()
@@ -79,8 +87,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="DSA Learning Agent API",
-    description="Production-Ready Adaptive DSA Platform with Dynamic Database Context, LinUCB Bandits & AI Interview Studio",
-    version="3.0.0",
+    description="Production-Ready Adaptive DSA Platform with Dynamic Database Context, LinUCB/Thompson Bandits & AI Interview Studio",
+    version="3.1.0",
     lifespan=lifespan,
 )
 
@@ -134,6 +142,8 @@ class RecommendationFeedbackRequest(BaseModel):
     frontend_question_id: int
     action: str  # 'solve', 'mark_solved', 'mark_failed', 'skip', 'not_attempted'
     time_spent_seconds: Optional[int] = 900
+    submission_count: Optional[int] = 1
+    hints_used: Optional[int] = 0
 
 
 class StartInterviewRequest(BaseModel):
@@ -143,8 +153,12 @@ class StartInterviewRequest(BaseModel):
     target_topics: Optional[List[str]] = None
 
 
+class ImportSolvedRequest(BaseModel):
+    problems: List[str]
+
+
 # ------------------------------------------------------------------
-# Auth Dependency & Rigid User Resolver
+# Auth Dependency & User Resolver
 # ------------------------------------------------------------------
 
 def get_current_user(
@@ -191,7 +205,7 @@ def get_current_user(
 
 
 def resolve_user_flexible(identifier: str, db: Session) -> User:
-    """Strictly resolves target user by UUID, leetcode_handle, or email without static fallback."""
+    """Strictly resolves target user by UUID, leetcode_handle, username, or email."""
     user = None
     try:
         uid = uuid.UUID(identifier)
@@ -216,6 +230,35 @@ def resolve_user_flexible(identifier: str, db: Session) -> User:
     return user
 
 
+def _compute_solved_stats(target_user: User, db: Session) -> Dict[str, Any]:
+    solved_qids = {
+        int(qid)
+        for (qid,) in db.query(UserSolvedProblem.frontend_question_id).filter_by(user_id=target_user.id).all()
+    }
+    solved_qids.update(
+        int(qid)
+        for (qid,) in db.query(Attempt.frontend_question_id).filter_by(user_id=target_user.id, success=True).all()
+    )
+
+    if solved_qids:
+        solved_problems = db.query(Problem).filter(Problem.frontend_question_id.in_(solved_qids)).all()
+        platform_total = len(solved_problems)
+        platform_easy = sum(1 for p in solved_problems if p.difficulty == DifficultyLevel.EASY)
+        platform_medium = sum(1 for p in solved_problems if p.difficulty == DifficultyLevel.MEDIUM)
+        platform_hard = sum(1 for p in solved_problems if p.difficulty == DifficultyLevel.HARD)
+    else:
+        platform_total = platform_easy = platform_medium = platform_hard = 0
+
+    return {
+        "solved_qids": solved_qids,
+        "platform_solved_count": platform_total,
+        "total_solved": max(platform_total, target_user.total_solved or 0),
+        "easy_solved": max(platform_easy, target_user.easy_solved or 0),
+        "medium_solved": max(platform_medium, target_user.medium_solved or 0),
+        "hard_solved": max(platform_hard, target_user.hard_solved or 0),
+    }
+
+
 # ------------------------------------------------------------------
 # Endpoints
 # ------------------------------------------------------------------
@@ -226,7 +269,8 @@ def health_check(db: Session = Depends(get_db)):
     try:
         user_count = db.query(User).count()
         problem_count = db.query(Problem).count()
-        db_status = f"healthy (registered_users: {user_count}, problems: {problem_count})"
+        topic_links = db.query(ProblemTopic).count()
+        db_status = f"healthy (registered_users: {user_count}, problems: {problem_count}, topic_links: {topic_links})"
     except Exception as e:
         db_status = f"unhealthy: {e}"
 
@@ -239,8 +283,7 @@ def health_check(db: Session = Depends(get_db)):
 @app.post("/api/v1/auth/register")
 def register_endpoint(req: RegisterRequest, db: Session = Depends(get_db)):
     try:
-        res = register_user(email=req.email, username=req.username, password=req.password, db=db)
-        return res
+        return register_user(email=req.email, username=req.username, password=req.password, db=db)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -250,8 +293,7 @@ def register_endpoint(req: RegisterRequest, db: Session = Depends(get_db)):
 @app.post("/api/v1/auth/verify-otp")
 def verify_otp_endpoint(req: VerifyOTPRequest, db: Session = Depends(get_db)):
     try:
-        res = verify_user_otp(email=req.email, otp_code=req.otp_code, db=db)
-        return res
+        return verify_user_otp(email=req.email, otp_code=req.otp_code, db=db)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -260,8 +302,7 @@ def verify_otp_endpoint(req: VerifyOTPRequest, db: Session = Depends(get_db)):
 @app.post("/api/v1/auth/login")
 def login_endpoint(req: LoginRequest, db: Session = Depends(get_db)):
     try:
-        res = login_user(identifier=req.identifier, password=req.password, db=db)
-        return res
+        return login_user(identifier=req.identifier, password=req.password, db=db)
     except ValueError as e:
         raise HTTPException(status_code=401, detail=str(e))
 
@@ -277,28 +318,8 @@ def get_current_user_profile(user: User = Depends(get_current_user), db: Session
         .filter(UserSkill.user_id == user.id)
         .all()
     )
-
-    # Dynamic calculation of solved problem counts directly from database tables
-    solved_qids = set(
-        qid for (qid,) in db.query(UserSolvedProblem.frontend_question_id).filter_by(user_id=user.id).all()
-    )
-    solved_qids.update(
-        qid for (qid,) in db.query(Attempt.frontend_question_id).filter_by(user_id=user.id, success=True).all()
-    )
-
-# In backend/main.py -> get_current_user_profile and get_analytics
-
-    if solved_qids:
-        solved_problems = db.query(Problem).filter(Problem.frontend_question_id.in_(solved_qids)).all()
-        total_solved = max(len(solved_problems), user.total_solved or 0)
-        easy_solved = max(sum(1 for p in solved_problems if p.difficulty == DifficultyLevel.EASY), user.easy_solved or 0)
-        medium_solved = max(sum(1 for p in solved_problems if p.difficulty == DifficultyLevel.MEDIUM), user.medium_solved or 0)
-        hard_solved = max(sum(1 for p in solved_problems if p.difficulty == DifficultyLevel.HARD), user.hard_solved or 0)
-    else:
-        total_solved = user.total_solved or 0
-        easy_solved = user.easy_solved or 0
-        medium_solved = user.medium_solved or 0
-        hard_solved = user.hard_solved or 0
+    solved_stats = _compute_solved_stats(user, db)
+    last_synced = getattr(user, "last_synced_at", None)
 
     return {
         "user_id": str(user.id),
@@ -309,23 +330,41 @@ def get_current_user_profile(user: User = Depends(get_current_user), db: Session
         "preferred_language": user.preferred_language,
         "user_avatar": user.user_avatar or f"https://ui-avatars.com/api/?name={user.username or user.leetcode_handle}",
         "global_ranking": user.global_ranking,
-        "total_solved": total_solved,
-        "easy_solved": easy_solved,
-        "medium_solved": medium_solved,
-        "hard_solved": hard_solved,
+        "total_solved": solved_stats["total_solved"],
+        "easy_solved": solved_stats["easy_solved"],
+        "medium_solved": solved_stats["medium_solved"],
+        "hard_solved": solved_stats["hard_solved"],
+        "platform_solved_count": solved_stats["platform_solved_count"],
         "contest_rating": user.contest_rating or 1500,
-        "demolition_points": getattr(user, "demolition_points", 0),
-        "current_streak": getattr(user, "current_streak", 0),
-        "skills": {s[0]: round(s[1], 2) for s in skills},
+        "current_streak": getattr(user, "current_streak", 0) or 0,
+        "total_active_days": getattr(user, "total_active_days", 0) or 0,
+        "last_synced_at": last_synced.isoformat() if last_synced else None,
+        "skills": {s[0]: round(s[1], 3) for s in skills},
     }
 
 
 @app.put("/users/profile")
 @app.put("/api/v1/users/profile")
 def update_user_profile(req: UpdateProfileRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    if req.leetcode_handle:
-        user.leetcode_handle = req.leetcode_handle.strip()
-        sync_leetcode_activity(username_or_id=user.leetcode_handle, session=db)
+    sync_result = None
+    if req.leetcode_handle is not None:
+        handle_clean = req.leetcode_handle.strip()
+        if handle_clean:
+            existing_other = (
+                db.query(User)
+                .filter(User.leetcode_handle == handle_clean, User.id != user.id)
+                .first()
+            )
+            if existing_other:
+                raise HTTPException(status_code=400, detail="This LeetCode handle is already linked to another account.")
+            user.leetcode_handle = handle_clean
+            db.flush()
+            sync_result = sync_leetcode_activity(username_or_id=user.id, session=db)
+            if sync_result.get("status") == "error":
+                raise HTTPException(status_code=400, detail=sync_result.get("message", "LeetCode sync failed."))
+        else:
+            user.leetcode_handle = None
+
     if req.preferred_language:
         user.preferred_language = req.preferred_language.strip()
 
@@ -336,6 +375,87 @@ def update_user_profile(req: UpdateProfileRequest, user: User = Depends(get_curr
         "preferred_language": user.preferred_language,
         "total_solved": user.total_solved,
         "contest_rating": user.contest_rating,
+        "current_streak": getattr(user, "current_streak", 0) or 0,
+        "sync_result": sync_result,
+    }
+
+
+# --- PROBLEM BROWSER APIs ---
+
+@app.get("/problems")
+@app.get("/api/v1/problems")
+def list_problems(
+    topic: Optional[str] = Query(None),
+    difficulty: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    status: Optional[str] = Query(None),  # 'solved' | 'unsolved' | None
+    limit: int = Query(25, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    solved_qids = {
+        int(qid)
+        for (qid,) in db.query(UserSolvedProblem.frontend_question_id).filter_by(user_id=user.id).all()
+    }
+    solved_qids.update(
+        int(qid)
+        for (qid,) in db.query(Attempt.frontend_question_id).filter_by(user_id=user.id, success=True).all()
+    )
+
+    q = db.query(Problem)
+    if topic:
+        q = (
+            q.join(ProblemTopic, Problem.frontend_question_id == ProblemTopic.frontend_question_id)
+            .join(Topic, ProblemTopic.topic_id == Topic.id)
+            .filter(Topic.name.ilike(topic.strip()))
+        )
+    if difficulty:
+        diff_clean = difficulty.strip().capitalize()
+        if diff_clean in ("Easy", "Medium", "Hard"):
+            q = q.filter(Problem.difficulty == DifficultyLevel(diff_clean))
+    if search:
+        term = f"%{search.strip()}%"
+        q = q.filter(Problem.title.ilike(term) | Problem.title_slug.ilike(term))
+    if status == "solved":
+        if solved_qids:
+            q = q.filter(Problem.frontend_question_id.in_(solved_qids))
+        else:
+            return {"total": 0, "items": []}
+    elif status == "unsolved" and solved_qids:
+        q = q.filter(~Problem.frontend_question_id.in_(solved_qids))
+
+    total = q.distinct().count()
+    problems = q.distinct().order_by(Problem.frontend_question_id.asc()).offset(offset).limit(limit).all()
+
+    prob_ids = [p.frontend_question_id for p in problems]
+    topic_map: Dict[int, List[str]] = {}
+    if prob_ids:
+        rows = (
+            db.query(ProblemTopic.frontend_question_id, Topic.name)
+            .join(Topic, ProblemTopic.topic_id == Topic.id)
+            .filter(ProblemTopic.frontend_question_id.in_(prob_ids))
+            .all()
+        )
+        for qid, tname in rows:
+            topic_map.setdefault(int(qid), []).append(tname)
+
+    return {
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "items": [
+            {
+                "problem_id": p.frontend_question_id,
+                "title": p.title,
+                "title_slug": p.title_slug,
+                "difficulty": p.difficulty.value if hasattr(p.difficulty, "value") else str(p.difficulty),
+                "expected_time_minutes": p.expected_time_minutes,
+                "topics": topic_map.get(p.frontend_question_id, []),
+                "is_solved": p.frontend_question_id in solved_qids,
+            }
+            for p in problems
+        ],
     }
 
 
@@ -346,12 +466,12 @@ def update_user_profile(req: UpdateProfileRequest, user: User = Depends(get_curr
 @app.post("/api/v1/recommendation/next")
 def get_next_recommendation(
     user_id: Optional[str] = Query(None),
+    strategy: str = Query("linucb"),
     user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
     target_user = resolve_user_flexible(user_id, db) if user_id else user
-    res = recommend_next_problem(user_id=target_user.id, session=db)
-    return res
+    return recommend_next_problem(user_id=target_user.id, session=db, strategy=strategy)
 
 
 @app.post("/recommendations/feedback")
@@ -383,21 +503,25 @@ def submit_recommendation_feedback(
     target_user = resolve_user_flexible(req.user_id, db) if req.user_id else user
     success = req.action in {"solve", "mark_solved"}
 
-    return record_problem_attempt(
-        user_id=target_user.id,
-        frontend_question_id=req.frontend_question_id,
-        time_spent_seconds=req.time_spent_seconds or 900,
-        success=success,
-        submission_count=1,
-        hints_used=0,
-        session=db,
-    )
+    try:
+        return record_problem_attempt(
+            user_id=target_user.id,
+            frontend_question_id=req.frontend_question_id,
+            time_spent_seconds=req.time_spent_seconds or 900,
+            success=success,
+            submission_count=req.submission_count or 1,
+            hints_used=req.hints_used or 0,
+            session=db,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.post("/recommendations/next-live")
 @app.post("/api/v1/recommendations/next-live")
 def recommend_next_problem_live(
     payload: LiveRecommendationRequest,
+    strategy: str = Query("linucb"),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -413,7 +537,7 @@ def recommend_next_problem_live(
         raise HTTPException(status_code=400, detail="Question IDs must be positive integers.")
 
     try:
-        return recommend_next_problem(user_id=user, session=db, live_solved_ids=solved_ids)
+        return recommend_next_problem(user_id=user, session=db, live_solved_ids=solved_ids, strategy=strategy)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -422,29 +546,47 @@ def recommend_next_problem_live(
 
 @app.post("/interviews/start")
 @app.post("/api/v1/interviews")
-def start_interview_session(req: StartInterviewRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    # Pass target_topics directly (if None, mock_interview_service dynamically selects lowest skills)
-    res = create_mock_interview(
+def start_interview_session(
+    req: StartInterviewRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return create_mock_interview(
         user_id=user.id,
         target_topics=req.target_topics,
         time_limit_minutes=req.duration_minutes or 45,
+        difficulty=req.difficulty or "Medium",
+        interview_type=req.interview_type or "DSA",
         session=db,
     )
-    res["interview_type"] = req.interview_type or "DSA"
-    res["difficulty"] = req.difficulty or "Medium"
-    return res
 
 
 @app.post("/interviews/submit")
 @app.post("/api/v1/interviews/{interview_id}/finish")
-def submit_interview_session(interview_id: Optional[str] = None, body: Optional[Dict[str, Any]] = None, db: Session = Depends(get_db)):
+def submit_interview_session(
+    interview_id: Optional[str] = None,
+    body: Optional[Dict[str, Any]] = Body(None),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     target_id = interview_id or (body.get("interview_id") if body else None)
     if not target_id:
         raise HTTPException(status_code=400, detail="interview_id required.")
 
-    code = body.get("submitted_code") if body else ""
-    res = complete_mock_interview(interview_id=uuid.UUID(target_id), submitted_code=code, session=db)
-    return res
+    try:
+        iid = uuid.UUID(str(target_id))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid interview_id format.")
+
+    mock = db.query(MockInterview).filter_by(id=iid).first()
+    if not mock:
+        raise HTTPException(status_code=404, detail="Mock interview not found.")
+    if mock.user_id != user.id:
+        raise HTTPException(status_code=403, detail="You do not own this mock interview session.")
+
+    code = (body or {}).get("submitted_code") or ""
+    pseudocode = (body or {}).get("pseudocode") or ""
+    return complete_mock_interview(interview_id=iid, submitted_code=code, pseudocode=pseudocode, session=db)
 
 
 @app.get("/interviews/history")
@@ -456,13 +598,60 @@ def get_interview_history(user: User = Depends(get_current_user), db: Session = 
             {
                 "interview_id": str(m.id),
                 "interview_type": m.interview_type,
+                "difficulty": m.difficulty.value if hasattr(m.difficulty, "value") else str(m.difficulty),
+                "target_topics": (m.target_topics or {}).get("topics", []),
+                "problems": (m.target_topics or {}).get("problems", []),
                 "status": m.status.value,
                 "overall_performance_index": m.overall_performance_index,
                 "communication_score": m.communication_score,
                 "code_quality_score": m.code_quality_score,
+                "time_management_score": m.time_management_score,
                 "created_at": m.created_at.isoformat(),
+                "completed_at": m.completed_at.isoformat() if m.completed_at else None,
             }
             for m in interviews
+        ],
+    }
+
+
+@app.get("/interviews/{interview_id}")
+def get_interview_detail(
+    interview_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        iid = uuid.UUID(interview_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid interview_id.")
+
+    mock = db.query(MockInterview).filter_by(id=iid).first()
+    if not mock:
+        raise HTTPException(status_code=404, detail="Mock interview not found.")
+    if mock.user_id != user.id:
+        raise HTTPException(status_code=403, detail="Access denied.")
+
+    transcripts = (
+        db.query(MockInterviewTranscript)
+        .filter_by(interview_id=iid)
+        .order_by(MockInterviewTranscript.timestamp.asc())
+        .all()
+    )
+    return {
+        "interview_id": str(mock.id),
+        "status": mock.status.value,
+        "interview_type": mock.interview_type,
+        "difficulty": mock.difficulty.value if hasattr(mock.difficulty, "value") else str(mock.difficulty),
+        "target_topics": (mock.target_topics or {}).get("topics", []),
+        "problems": (mock.target_topics or {}).get("problems", []),
+        "transcripts": [
+            {
+                "speaker": t.speaker,
+                "message_text": t.message_text,
+                "hint_given": t.hint_given.value if t.hint_given else None,
+                "timestamp": t.timestamp.isoformat(),
+            }
+            for t in transcripts
         ],
     }
 
@@ -484,35 +673,63 @@ def get_analytics(user_id: Optional[str] = None, user: User = Depends(get_curren
         db.query(Topic.name, UserSkill.skill_score)
         .join(UserSkill, Topic.id == UserSkill.topic_id)
         .filter(UserSkill.user_id == target_user.id)
+        .order_by(Topic.name.asc())
         .all()
     )
 
-    attempts = db.query(Attempt).filter_by(user_id=target_user.id).all()
-    total_attempts = len(attempts)
-    total_correct = sum(1 for a in attempts if a.success)
+    attempts_with_prob = (
+        db.query(Attempt, Problem)
+        .join(Problem, Attempt.frontend_question_id == Problem.frontend_question_id)
+        .filter(Attempt.user_id == target_user.id)
+        .order_by(Attempt.created_at.desc())
+        .all()
+    )
+
+    total_attempts = len(attempts_with_prob)
+    total_correct = sum(1 for a, _ in attempts_with_prob if a.success)
     overall_accuracy = (total_correct / total_attempts) if total_attempts > 0 else 0.0
 
-    # Real solved counts calculated directly from user solved records
-    solved_qids = set(
-        qid for (qid,) in db.query(UserSolvedProblem.frontend_question_id).filter_by(user_id=target_user.id).all()
+    rewards = [float(a.computed_reward) for a, _ in attempts_with_prob if a.computed_reward is not None]
+    average_reward = round(sum(rewards) / len(rewards), 3) if rewards else 0.0
+    total_time_seconds = sum(int(a.time_spent_seconds or 0) for a, _ in attempts_with_prob)
+    avg_time_minutes = round((total_time_seconds / total_attempts) / 60.0, 1) if total_attempts > 0 else 0.0
+
+    accuracy_by_difficulty = {}
+    for diff_label in ("Easy", "Medium", "Hard"):
+        diff_attempts = [
+            a
+            for a, p in attempts_with_prob
+            if (p.difficulty.value if hasattr(p.difficulty, "value") else str(p.difficulty)) == diff_label
+        ]
+        cnt = len(diff_attempts)
+        corr = sum(1 for a in diff_attempts if a.success)
+        accuracy_by_difficulty[diff_label] = {
+            "attempts": cnt,
+            "correct": corr,
+            "accuracy": round(corr / cnt, 3) if cnt > 0 else 0.0,
+        }
+
+    solved_stats = _compute_solved_stats(target_user, db)
+    sorted_skills = sorted(skills, key=lambda s: s[1])
+    weakest_topics = [{"topic": s[0], "score": round(s[1], 3)} for s in sorted_skills[:5]]
+    strongest_topics = [{"topic": s[0], "score": round(s[1], 3)} for s in sorted_skills[-5:][::-1]]
+
+    completed_interviews = (
+        db.query(MockInterview)
+        .filter_by(user_id=target_user.id, status=InterviewStatus.COMPLETED)
+        .all()
     )
-    solved_qids.update(
-        qid for (qid,) in db.query(Attempt.frontend_question_id).filter_by(user_id=target_user.id, success=True).all()
+    avg_interview_score = (
+        round(
+            sum(float(m.overall_performance_index or 0) for m in completed_interviews) / len(completed_interviews),
+            3,
+        )
+        if completed_interviews
+        else 0.0
     )
 
-    if solved_qids:
-        solved_problems = db.query(Problem).filter(Problem.frontend_question_id.in_(solved_qids)).all()
-        total_solved = len(solved_problems)
-        easy_solved = sum(1 for p in solved_problems if p.difficulty == DifficultyLevel.EASY)
-        medium_solved = sum(1 for p in solved_problems if p.difficulty == DifficultyLevel.MEDIUM)
-        hard_solved = sum(1 for p in solved_problems if p.difficulty == DifficultyLevel.HARD)
-    else:
-        total_solved = target_user.total_solved or 0
-        easy_solved = target_user.easy_solved or 0
-        medium_solved = target_user.medium_solved or 0
-        hard_solved = target_user.hard_solved or 0
-
-    radar_data = [{"topic": s[0], "score": round(s[1], 2)} for s in skills]
+    radar_data = [{"topic": s[0], "score": round(s[1] * 100, 1)} for s in skills]
+    last_synced = getattr(target_user, "last_synced_at", None)
 
     return {
         "user_id": str(target_user.id),
@@ -520,16 +737,41 @@ def get_analytics(user_id: Optional[str] = None, user: User = Depends(get_curren
         "leetcode_handle": target_user.leetcode_handle,
         "user_avatar": target_user.user_avatar or f"https://ui-avatars.com/api/?name={target_user.username or target_user.leetcode_handle}",
         "global_ranking": target_user.global_ranking,
-        "total_solved": total_solved,
-        "easy_solved": easy_solved,
-        "medium_solved": medium_solved,
-        "hard_solved": hard_solved,
+        "total_solved": solved_stats["total_solved"],
+        "easy_solved": solved_stats["easy_solved"],
+        "medium_solved": solved_stats["medium_solved"],
+        "hard_solved": solved_stats["hard_solved"],
+        "platform_solved_count": solved_stats["platform_solved_count"],
         "contest_rating": target_user.contest_rating or 1500,
+        "current_streak": getattr(target_user, "current_streak", 0) or 0,
+        "total_active_days": getattr(target_user, "total_active_days", 0) or 0,
+        "last_synced_at": last_synced.isoformat() if last_synced else None,
         "total_attempts": total_attempts,
         "total_correct": total_correct,
         "overall_accuracy": round(overall_accuracy, 3),
+        "average_reward": average_reward,
+        "average_time_minutes": avg_time_minutes,
+        "total_time_minutes": round(total_time_seconds / 60.0, 1),
+        "accuracy_by_difficulty": accuracy_by_difficulty,
+        "weakest_topics": weakest_topics,
+        "strongest_topics": strongest_topics,
+        "completed_interviews_count": len(completed_interviews),
+        "average_interview_score": avg_interview_score,
+        "recent_attempts": [
+            {
+                "attempt_id": str(a.id),
+                "problem_id": p.frontend_question_id,
+                "title": p.title,
+                "difficulty": p.difficulty.value if hasattr(p.difficulty, "value") else str(p.difficulty),
+                "success": a.success,
+                "time_spent_seconds": a.time_spent_seconds,
+                "computed_reward": round(float(a.computed_reward), 3) if a.computed_reward is not None else None,
+                "created_at": a.created_at.isoformat(),
+            }
+            for a, p in attempts_with_prob[:15]
+        ],
         "radar_data": radar_data,
-        "skills": {s[0]: round(s[1], 2) for s in skills},
+        "skills": {s[0]: round(s[1], 3) for s in skills},
     }
 
 
@@ -538,15 +780,23 @@ def get_analytics(user_id: Optional[str] = None, user: User = Depends(get_curren
 @app.post("/admin/sync-catalog")
 @app.post("/api/v1/admin/sync-catalog")
 def trigger_catalog_sync(db: Session = Depends(get_db)):
-    res = sync_leetcode_catalog(db)
-    return res
+    return sync_leetcode_catalog(db)
 
 
 @app.post("/leetcode/sync")
 @app.post("/api/v1/leetcode/sync")
 def trigger_leetcode_sync(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    res = sync_leetcode_activity(username_or_id=user.leetcode_handle, session=db)
-    return res
+    return sync_leetcode_activity(username_or_id=user.id, session=db)
+
+
+@app.post("/leetcode/import-solved")
+@app.post("/api/v1/leetcode/import-solved")
+def import_leetcode_solved(
+    req: ImportSolvedRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return import_solved_problems(user=user, identifiers=req.problems, session=db)
 
 
 @app.get("/users/me/sync-audit")
@@ -570,6 +820,9 @@ def get_user_sync_audit(
     solved_ids = {
         row[0] for row in db.query(UserSolvedProblem.frontend_question_id).filter_by(user_id=user.id).all()
     }
+    solved_ids.update(
+        row[0] for row in db.query(Attempt.frontend_question_id).filter_by(user_id=user.id, success=True).all()
+    )
     catalog_ids = {row[0] for row in db.query(Problem.frontend_question_id).all()}
 
     solved_present_in_catalog = len(solved_ids & catalog_ids)
@@ -579,8 +832,10 @@ def get_user_sync_audit(
     return {
         "user_id": str(user.id),
         "leetcode_handle": user.leetcode_handle,
+        "leetcode_reported_total_solved": user.total_solved or 0,
         "total_catalog_problems": total_catalog_problems,
-        "current_user_total_solved": len(solved_ids),
+        "current_user_total_solved": max(len(solved_ids), user.total_solved or 0),
+        "platform_tracked_solved": len(solved_ids),
         "solved_problems_present_in_catalog": solved_present_in_catalog,
         "solved_problems_missing_from_catalog": solved_missing_from_catalog,
         "final_recommendation_candidate_count": final_recommendation_candidate_count,
@@ -595,6 +850,12 @@ async def websocket_interview_endpoint(websocket: WebSocket, interview_id: str):
     db = SessionLocal()
     try:
         iid = uuid.UUID(interview_id)
+        mock = db.query(MockInterview).filter_by(id=iid).first()
+        if not mock:
+            await websocket.send_json({"event": "error", "message": "Interview session not found."})
+            await websocket.close()
+            return
+
         await websocket.send_json({
             "event": "connected",
             "interview_id": interview_id,
@@ -603,7 +864,7 @@ async def websocket_interview_endpoint(websocket: WebSocket, interview_id: str):
 
         while True:
             data = await websocket.receive_json()
-            user_msg = data.get("message", "")
+            user_msg = (data.get("message") or data.get("message_text") or "").strip()
             hint_req = data.get("hint_requested", None)
 
             if not user_msg and not hint_req:
@@ -612,7 +873,7 @@ async def websocket_interview_endpoint(websocket: WebSocket, interview_id: str):
             response = generate_socratic_response(
                 interview_id=iid,
                 user_message=user_msg,
-                requested_hint=hint_req,
+                requested_hint=str(hint_req) if hint_req else None,
                 session=db,
             )
 

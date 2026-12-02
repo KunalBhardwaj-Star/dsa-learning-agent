@@ -112,3 +112,15 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+def ensure_schema_columns():
+    """Safely adds non-breaking columns to existing tables if missing."""
+    ddl_statements = [
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS current_streak INTEGER DEFAULT 0",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS total_active_days INTEGER DEFAULT 0",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_synced_at TIMESTAMPTZ",
+    ]
+    with engine.begin() as conn:
+        for stmt in ddl_statements:
+            conn.execute(text(stmt))
