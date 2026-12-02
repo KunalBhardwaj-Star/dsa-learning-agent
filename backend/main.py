@@ -5,7 +5,7 @@ import logging
 from contextlib import asynccontextmanager
 from typing import Optional, Dict, Any, List
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect, Depends, Header, Body
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect, Depends, Header, Body, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -48,6 +48,7 @@ from backend.services.leetcode_sync import (
     sync_leetcode_activity,
     sync_leetcode_catalog,
     import_solved_problems,
+    sync_full_solved_with_session,
 )
 from backend.services.mock_interview_service import (
     create_mock_interview,
@@ -157,6 +158,11 @@ class ImportSolvedRequest(BaseModel):
     problems: List[str]
 
 
+class FullSessionSyncRequest(BaseModel):
+    leetcode_session: str
+    csrf_token: Optional[str] = None
+
+
 # ------------------------------------------------------------------
 # Auth Dependency & User Resolver
 # ------------------------------------------------------------------
@@ -231,14 +237,19 @@ def resolve_user_flexible(identifier: str, db: Session) -> User:
 
 
 def _compute_solved_stats(target_user: User, db: Session) -> Dict[str, Any]:
-    solved_qids = {
-        int(qid)
-        for (qid,) in db.query(UserSolvedProblem.frontend_question_id).filter_by(user_id=target_user.id).all()
+    usp_rows = db.query(UserSolvedProblem).filter_by(user_id=target_user.id).all()
+    usp_qids = {int(r.frontend_question_id) for r in usp_rows}
+    leetcode_qids = {
+        int(r.frontend_question_id)
+        for r in usp_rows
+        if r.source in ("LEETCODE_SESSION_SYNC", "LEETCODE_SYNC", "MANUAL_IMPORT")
     }
-    solved_qids.update(
+    att_qids = {
         int(qid)
         for (qid,) in db.query(Attempt.frontend_question_id).filter_by(user_id=target_user.id, success=True).all()
-    )
+    }
+    solved_qids = usp_qids | att_qids
+    platform_only_qids = solved_qids - leetcode_qids
 
     if solved_qids:
         solved_problems = db.query(Problem).filter(Problem.frontend_question_id.in_(solved_qids)).all()
@@ -249,13 +260,17 @@ def _compute_solved_stats(target_user: User, db: Session) -> Dict[str, Any]:
     else:
         platform_total = platform_easy = platform_medium = platform_hard = 0
 
+    has_lc = bool(target_user.leetcode_handle and (target_user.total_solved or 0) > 0)
     return {
         "solved_qids": solved_qids,
+        "leetcode_qids": leetcode_qids,
+        "platform_only_qids": platform_only_qids,
         "platform_solved_count": platform_total,
-        "total_solved": max(platform_total, target_user.total_solved or 0),
-        "easy_solved": max(platform_easy, target_user.easy_solved or 0),
-        "medium_solved": max(platform_medium, target_user.medium_solved or 0),
-        "hard_solved": max(platform_hard, target_user.hard_solved or 0),
+        "platform_only_solved_count": len(platform_only_qids),
+        "total_solved": int(target_user.total_solved) if has_lc else max(platform_total, target_user.total_solved or 0),
+        "easy_solved": int(target_user.easy_solved) if has_lc else max(platform_easy, target_user.easy_solved or 0),
+        "medium_solved": int(target_user.medium_solved) if has_lc else max(platform_medium, target_user.medium_solved or 0),
+        "hard_solved": int(target_user.hard_solved) if has_lc else max(platform_hard, target_user.hard_solved or 0),
     }
 
 
@@ -298,11 +313,39 @@ def verify_otp_endpoint(req: VerifyOTPRequest, db: Session = Depends(get_db)):
         raise HTTPException(status_code=400, detail=str(e))
 
 
+import time as _time
+_LAST_CATALOG_SYNC_TS: float = _time.time()
+
+
+def _background_catalog_sync_if_stale():
+    """Refreshes LeetCode catalog in background if stale (> 1h)."""
+    global _LAST_CATALOG_SYNC_TS
+    now_ts = _time.time()
+    if (now_ts - _LAST_CATALOG_SYNC_TS) <= 3600:
+        return
+    _LAST_CATALOG_SYNC_TS = now_ts
+    db = SessionLocal()
+    try:
+        sync_leetcode_catalog(db)
+    except Exception as exc:
+        logger.warning(f"Background catalog sync failed: {exc}")
+    finally:
+        db.close()
+
+
 @app.post("/auth/login")
 @app.post("/api/v1/auth/login")
-def login_endpoint(req: LoginRequest, db: Session = Depends(get_db)):
+def login_endpoint(req: LoginRequest, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
     try:
-        return login_user(identifier=req.identifier, password=req.password, db=db)
+        res = login_user(identifier=req.identifier, password=req.password, db=db)
+        user_id_str = res.get("user", {}).get("id")
+        if user_id_str and res.get("user", {}).get("leetcode_handle"):
+            try:
+                sync_leetcode_activity(username_or_id=uuid.UUID(user_id_str), session=db)
+            except Exception as sync_exc:
+                logger.warning(f"Immediate login LeetCode sync skipped for user={user_id_str}: {sync_exc}")
+        background_tasks.add_task(_background_catalog_sync_if_stale)
+        return res
     except ValueError as e:
         raise HTTPException(status_code=401, detail=str(e))
 
@@ -335,6 +378,7 @@ def get_current_user_profile(user: User = Depends(get_current_user), db: Session
         "medium_solved": solved_stats["medium_solved"],
         "hard_solved": solved_stats["hard_solved"],
         "platform_solved_count": solved_stats["platform_solved_count"],
+        "platform_only_solved_count": solved_stats["platform_only_solved_count"],
         "contest_rating": user.contest_rating or 1500,
         "current_streak": getattr(user, "current_streak", 0) or 0,
         "total_active_days": getattr(user, "total_active_days", 0) or 0,
@@ -388,20 +432,23 @@ def list_problems(
     topic: Optional[str] = Query(None),
     difficulty: Optional[str] = Query(None),
     search: Optional[str] = Query(None),
-    status: Optional[str] = Query(None),  # 'solved' | 'unsolved' | None
+    status: Optional[str] = Query(None),  # 'solved' | 'leetcode_solved' | 'platform_solved' | 'unsolved' | None
     limit: int = Query(25, ge=1, le=100),
     offset: int = Query(0, ge=0),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    solved_qids = {
-        int(qid)
-        for (qid,) in db.query(UserSolvedProblem.frontend_question_id).filter_by(user_id=user.id).all()
+    usp_rows = db.query(UserSolvedProblem).filter_by(user_id=user.id).all()
+    source_by_qid: Dict[int, str] = {int(r.frontend_question_id): r.source for r in usp_rows}
+    for (qid,) in db.query(Attempt.frontend_question_id).filter_by(user_id=user.id, success=True).all():
+        source_by_qid.setdefault(int(qid), "PLATFORM_ATTEMPT")
+
+    solved_qids = set(source_by_qid.keys())
+    leetcode_qids = {
+        qid for qid, src in source_by_qid.items()
+        if src in ("LEETCODE_SESSION_SYNC", "LEETCODE_SYNC", "MANUAL_IMPORT")
     }
-    solved_qids.update(
-        int(qid)
-        for (qid,) in db.query(Attempt.frontend_question_id).filter_by(user_id=user.id, success=True).all()
-    )
+    platform_only_qids = solved_qids - leetcode_qids
 
     q = db.query(Problem)
     if topic:
@@ -420,6 +467,16 @@ def list_problems(
     if status == "solved":
         if solved_qids:
             q = q.filter(Problem.frontend_question_id.in_(solved_qids))
+        else:
+            return {"total": 0, "items": []}
+    elif status == "leetcode_solved":
+        if leetcode_qids:
+            q = q.filter(Problem.frontend_question_id.in_(leetcode_qids))
+        else:
+            return {"total": 0, "items": []}
+    elif status == "platform_solved":
+        if platform_only_qids:
+            q = q.filter(Problem.frontend_question_id.in_(platform_only_qids))
         else:
             return {"total": 0, "items": []}
     elif status == "unsolved" and solved_qids:
@@ -453,6 +510,7 @@ def list_problems(
                 "expected_time_minutes": p.expected_time_minutes,
                 "topics": topic_map.get(p.frontend_question_id, []),
                 "is_solved": p.frontend_question_id in solved_qids,
+                "solved_source": source_by_qid.get(p.frontend_question_id),
             }
             for p in problems
         ],
@@ -742,6 +800,7 @@ def get_analytics(user_id: Optional[str] = None, user: User = Depends(get_curren
         "medium_solved": solved_stats["medium_solved"],
         "hard_solved": solved_stats["hard_solved"],
         "platform_solved_count": solved_stats["platform_solved_count"],
+        "platform_only_solved_count": solved_stats["platform_only_solved_count"],
         "contest_rating": target_user.contest_rating or 1500,
         "current_streak": getattr(target_user, "current_streak", 0) or 0,
         "total_active_days": getattr(target_user, "total_active_days", 0) or 0,
@@ -785,8 +844,14 @@ def trigger_catalog_sync(db: Session = Depends(get_db)):
 
 @app.post("/leetcode/sync")
 @app.post("/api/v1/leetcode/sync")
-def trigger_leetcode_sync(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return sync_leetcode_activity(username_or_id=user.id, session=db)
+def trigger_leetcode_sync(
+    background_tasks: BackgroundTasks,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    res = sync_leetcode_activity(username_or_id=user.id, session=db)
+    background_tasks.add_task(_background_catalog_sync_if_stale)
+    return res
 
 
 @app.post("/leetcode/import-solved")
@@ -797,6 +862,24 @@ def import_leetcode_solved(
     db: Session = Depends(get_db),
 ):
     return import_solved_problems(user=user, identifiers=req.problems, session=db)
+
+
+@app.post("/leetcode/sync-full")
+@app.post("/api/v1/leetcode/sync-full")
+def sync_full_leetcode_solved(
+    req: FullSessionSyncRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    res = sync_full_solved_with_session(
+        user=user,
+        leetcode_session=req.leetcode_session,
+        csrf_token=req.csrf_token,
+        session=db,
+    )
+    if res.get("status") == "error":
+        raise HTTPException(status_code=400, detail=res.get("message", "Full sync failed."))
+    return res
 
 
 @app.get("/users/me/sync-audit")

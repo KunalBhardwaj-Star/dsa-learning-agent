@@ -8,7 +8,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(
 
 from backend.db.database import SessionLocal
 from backend.db.models import User
-from backend.services.leetcode_sync import sync_leetcode_activity
+from backend.services.leetcode_sync import sync_leetcode_activity, sync_leetcode_catalog
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("BackgroundSyncScheduler")
@@ -18,10 +18,12 @@ scheduler = BackgroundScheduler()
 def scheduled_leetcode_sync_job():
     """
     Background Cron / Scheduler Job:
-    Polls LeetCode GraphQL every 15 minutes for all registered users in PostgreSQL.
+    Refreshes LeetCode problem catalog and polls LeetCode GraphQL every 15 minutes for all registered users.
     """
     db: Session = SessionLocal()
     try:
+        cat_res = sync_leetcode_catalog(db)
+        logger.info(f"Scheduled catalog sync: inserted={cat_res.get('inserted')}, updated={cat_res.get('updated')}")
         users = db.query(User).all()
         logger.info(f"Running scheduled LeetCode sync job for {len(users)} registered users...")
 

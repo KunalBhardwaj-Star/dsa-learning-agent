@@ -147,7 +147,7 @@ def fetch_leetcode_catalog_graphql(limit: int = 5000) -> List[Dict[str, Any]]:
     """
     all_questions: List[Dict[str, Any]] = []
     skip = 0
-    page_size = min(200, limit)
+    page_size = min(100, limit)
     total = None
 
     while len(all_questions) < limit:
@@ -401,23 +401,31 @@ def _sync_accepted_submissions(user: User, profile_data: Dict[str, Any], session
         .all()
     }
 
-    newly_added = 0
     now = datetime.now(timezone.utc)
+    to_insert = []
     for prob in matched_problems:
         if prob.frontend_question_id not in existing_solved:
-            session.add(
-                UserSolvedProblem(
-                    user_id=user.id,
-                    frontend_question_id=prob.frontend_question_id,
-                    solved_at=accepted_slugs.get(prob.title_slug, now),
-                    synced_at=now,
-                    source="LEETCODE_SYNC",
-                )
+            to_insert.append(
+                {
+                    "id": uuid.uuid4(),
+                    "user_id": user.id,
+                    "frontend_question_id": prob.frontend_question_id,
+                    "solved_at": accepted_slugs.get(prob.title_slug, now),
+                    "synced_at": now,
+                    "source": "LEETCODE_SYNC",
+                }
             )
             existing_solved.add(prob.frontend_question_id)
-            newly_added += 1
 
-    return newly_added
+    if to_insert:
+        stmt = (
+            pg_insert(UserSolvedProblem)
+            .values(to_insert)
+            .on_conflict_do_nothing(index_elements=["user_id", "frontend_question_id"])
+        )
+        session.execute(stmt)
+
+    return len(to_insert)
 
 
 def import_solved_problems(
@@ -426,18 +434,43 @@ def import_solved_problems(
     session: Session,
 ) -> Dict[str, Any]:
     """
-    Manual / fallback import of solved LeetCode problems by question ID or title_slug.
-    Prevents duplicates and preserves existing records.
+    Manual / fallback import of solved LeetCode problems by question ID, title_slug,
+    LeetCode problem URL, or raw JSON export. Prevents duplicates and preserves existing records.
     """
+    import json as _json
+    import re as _re
+
     if not identifiers:
         return {"status": "success", "added": 0, "already_solved": 0, "unmatched": 0}
 
+    expanded: List[str] = []
+    for item in identifiers:
+        raw = str(item).strip()
+        if not raw:
+            continue
+        if raw.startswith("{") or raw.startswith("["):
+            try:
+                parsed = _json.loads(raw)
+                if isinstance(parsed, dict) and "stat_status_pairs" in parsed:
+                    for pair in parsed["stat_status_pairs"]:
+                        if pair.get("status") == "ac" and pair.get("stat", {}).get("frontend_question_id"):
+                            expanded.append(str(pair["stat"]["frontend_question_id"]))
+                    continue
+                if isinstance(parsed, list):
+                    for el in parsed:
+                        expanded.append(str(el))
+                    continue
+            except Exception:
+                pass
+        url_match = _re.search(r"leetcode\.com/problems/([a-z0-9-]+)", raw.lower())
+        if url_match:
+            expanded.append(url_match.group(1))
+        else:
+            expanded.append(raw)
+
     ids_int = []
     slugs = []
-    for item in identifiers:
-        s = str(item).strip()
-        if not s:
-            continue
+    for s in expanded:
         if s.isdigit():
             ids_int.append(int(s))
         else:
@@ -459,31 +492,176 @@ def import_solved_problems(
     }
 
     now = datetime.now(timezone.utc)
-    added = 0
+    to_insert = []
     already = 0
     for qid in matched_qids:
         if qid in existing_solved:
             already += 1
         else:
-            session.add(
-                UserSolvedProblem(
-                    user_id=user.id,
-                    frontend_question_id=qid,
-                    solved_at=now,
-                    synced_at=now,
-                    source="MANUAL_IMPORT",
-                )
+            to_insert.append(
+                {
+                    "id": uuid.uuid4(),
+                    "user_id": user.id,
+                    "frontend_question_id": qid,
+                    "solved_at": now,
+                    "synced_at": now,
+                    "source": "MANUAL_IMPORT",
+                }
             )
             existing_solved.add(qid)
-            added += 1
+
+    if to_insert:
+        stmt = (
+            pg_insert(UserSolvedProblem)
+            .values(to_insert)
+            .on_conflict_do_nothing(index_elements=["user_id", "frontend_question_id"])
+        )
+        session.execute(stmt)
 
     session.commit()
     return {
         "status": "success",
-        "added": added,
+        "added": len(to_insert),
         "already_solved": already,
-        "unmatched": max(0, len(identifiers) - (added + already)),
+        "unmatched": max(0, len(expanded) - (len(to_insert) + already)),
         "total_tracked_solved": len(existing_solved),
+    }
+
+
+def sync_full_solved_with_session(
+    user: User,
+    leetcode_session: str,
+    csrf_token: Optional[str] = None,
+    session: Session = None,
+) -> Dict[str, Any]:
+    """
+    Uses a user-provided LEETCODE_SESSION cookie (never stored in DB) to fetch all
+    accepted (AC) problems via LeetCode GraphQL `filters: {status: AC}` and sync them
+    into `user_solved_problems`.
+    """
+    if session is None:
+        raise ValueError("Database session is required.")
+
+    lc_cookie = (leetcode_session or "").strip()
+    if not lc_cookie:
+        return {"status": "error", "message": "LEETCODE_SESSION cookie cannot be empty."}
+
+    query = """
+    query problemsetQuestionList($categorySlug: String, $limit: Int, $skip: Int, $filters: QuestionListFilterInput) {
+        problemsetQuestionList: questionList(
+            categorySlug: $categorySlug
+            limit: $limit
+            skip: $skip
+            filters: $filters
+        ) {
+            total: totalNum
+            questions: data {
+                frontendQuestionId: questionFrontendId
+                titleSlug
+                status
+            }
+        }
+    }
+    """
+
+    cookies = {"LEETCODE_SESSION": lc_cookie}
+    headers = dict(GRAPHQL_HEADERS)
+    if csrf_token and csrf_token.strip():
+        cookies["csrftoken"] = csrf_token.strip()
+        headers["x-csrftoken"] = csrf_token.strip()
+
+    solved_qids: List[int] = []
+    skip = 0
+    total = None
+
+    while True:
+        try:
+            resp = requests.post(
+                LEETCODE_GRAPHQL_URL,
+                json={
+                    "query": query,
+                    "variables": {
+                        "categorySlug": "",
+                        "skip": skip,
+                        "limit": 100,
+                        "filters": {"status": "AC"},
+                    },
+                },
+                headers=headers,
+                cookies=cookies,
+                timeout=15,
+            )
+            if resp.status_code != 200:
+                return {"status": "error", "message": f"LeetCode returned HTTP {resp.status_code}."}
+            data = resp.json().get("data") or {}
+            pql = data.get("problemsetQuestionList") or {}
+            if total is None:
+                total = int(pql.get("total") or 0)
+                if total == 0:
+                    return {
+                        "status": "error",
+                        "message": "Invalid or expired LEETCODE_SESSION cookie (LeetCode returned 0 solved problems).",
+                    }
+            batch = pql.get("questions") or []
+            if not batch:
+                break
+            for q in batch:
+                qid_str = str(q.get("frontendQuestionId") or "")
+                if qid_str.isdigit():
+                    solved_qids.append(int(qid_str))
+            skip += len(batch)
+            if skip >= total or len(batch) < 100:
+                break
+            time.sleep(0.1)
+        except requests.RequestException as exc:
+            return {"status": "error", "message": f"Network error contacting LeetCode: {exc}"}
+
+    catalog_ids = {row[0] for row in session.query(Problem.frontend_question_id).all()}
+    existing_rows = {
+        row.frontend_question_id: row
+        for row in session.query(UserSolvedProblem).filter_by(user_id=user.id).all()
+    }
+
+    now = datetime.now(timezone.utc)
+    to_insert = []
+    upgraded = 0
+    unique_lc_qids = {qid for qid in solved_qids if qid in catalog_ids}
+
+    for qid in unique_lc_qids:
+        if qid not in existing_rows:
+            to_insert.append(
+                {
+                    "id": uuid.uuid4(),
+                    "user_id": user.id,
+                    "frontend_question_id": qid,
+                    "solved_at": now,
+                    "synced_at": now,
+                    "source": "LEETCODE_SESSION_SYNC",
+                }
+            )
+        elif existing_rows[qid].source == "PLATFORM_ATTEMPT":
+            existing_rows[qid].source = "LEETCODE_SESSION_SYNC"
+            existing_rows[qid].synced_at = now
+            upgraded += 1
+
+    if to_insert:
+        chunk_size = 1000
+        for i in range(0, len(to_insert), chunk_size):
+            stmt = (
+                pg_insert(UserSolvedProblem)
+                .values(to_insert[i : i + chunk_size])
+                .on_conflict_do_nothing(index_elements=["user_id", "frontend_question_id"])
+            )
+            session.execute(stmt)
+
+    session.commit()
+    total_tracked = len(existing_rows) + len(to_insert)
+    return {
+        "status": "success",
+        "discovered_on_leetcode": len(unique_lc_qids),
+        "added": len(to_insert),
+        "upgraded_existing": upgraded,
+        "total_tracked_solved": total_tracked,
     }
 
 

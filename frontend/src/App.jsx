@@ -118,9 +118,11 @@ export default function App() {
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [submittingFeedback, setSubmittingFeedback] = useState(false);
 
-  // Manual Import State
+  // Manual Import & Full Session Sync State
   const [importText, setImportText] = useState('');
   const [importingSolved, setImportingSolved] = useState(false);
+  const [lcSessionCookie, setLcSessionCookie] = useState('');
+  const [fullSyncing, setFullSyncing] = useState(false);
 
   // AI Interview State & WebSocket
   const [interview, setInterview] = useState(null);
@@ -526,10 +528,11 @@ export default function App() {
 
   const handleImportSolved = async (e) => {
     e.preventDefault();
-    const items = importText
-      .split(/[\s,;]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const trimmed = importText.trim();
+    if (!trimmed) return;
+    const items = (trimmed.startsWith('{') || trimmed.startsWith('['))
+      ? [trimmed]
+      : trimmed.split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean);
     if (!items.length) return;
     setImportingSolved(true);
     try {
@@ -551,6 +554,33 @@ export default function App() {
       showToast('error', 'Failed to import solved problems.');
     } finally {
       setImportingSolved(false);
+    }
+  };
+
+  const handleFullSessionSync = async (e) => {
+    e.preventDefault();
+    if (!lcSessionCookie.trim()) return;
+    setFullSyncing(true);
+    try {
+      const res = await fetch(`${API_BASE}/leetcode/sync-full`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ leetcode_session: lcSessionCookie.trim() }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        showToast('success', `Synced ${data.discovered_on_leetcode} solved problems from LeetCode (${data.added} newly added)!`);
+        setLcSessionCookie('');
+        await fetchCurrentUser(token);
+        await fetchSyncAudit(token);
+        if (activeSection === 'problems') await fetchProblems(token);
+      } else {
+        showToast('error', data.detail || 'Full session sync failed.');
+      }
+    } catch (err) {
+      showToast('error', 'Network error during full LeetCode sync.');
+    } finally {
+      setFullSyncing(false);
     }
   };
 
@@ -578,6 +608,7 @@ export default function App() {
         setLastSyncTime(new Date());
         showToast('success', `Synced ${data.leetcode_handle}: ${data.total_solved} solved, Streak ${data.current_streak || 0}d.`);
         await fetchCurrentUser(token);
+        if (activeSection === 'problems') await fetchProblems(token);
       } else if (res.status === 401) {
         handleUnauthorized();
       } else {
@@ -1524,7 +1555,9 @@ export default function App() {
                           style={{ background: styles.inputBg, border: `1px solid ${styles.cardBorder}`, color: styles.textPrimary, padding: '0.45rem 0.65rem', borderRadius: '0.5rem', fontSize: '0.84rem' }}
                         >
                           <option value="unsolved">Unsolved</option>
-                          <option value="solved">Solved</option>
+                          <option value="leetcode_solved">Solved on LeetCode</option>
+                          <option value="platform_solved">Solved on Platform</option>
+                          <option value="solved">All Solved</option>
                           <option value="">All Status</option>
                         </select>
                         <button
@@ -1535,6 +1568,20 @@ export default function App() {
                         </button>
                       </div>
                     </div>
+
+                    {(problemStatusFilter === 'solved' || problemStatusFilter === 'leetcode_solved' || problemStatusFilter === 'platform_solved') && user && (
+                      <div style={{ background: isDark ? 'rgba(59, 130, 246, 0.12)' : '#eff6ff', border: '1px solid rgba(59, 130, 246, 0.35)', borderRadius: '0.6rem', padding: '0.65rem 1rem', marginBottom: '1rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem', fontSize: '0.82rem' }}>
+                        <span style={{ color: styles.textSecondary }}>
+                          Showing <strong style={{ color: styles.textPrimary }}>{problemsTotal}</strong> tracked problem(s) · LeetCode profile total: <strong style={{ color: '#10b981' }}>{user.total_solved}</strong> · Platform-only solves: <strong style={{ color: '#f59e0b' }}>{user.platform_only_solved_count ?? 0}</strong>.
+                        </span>
+                        <button
+                          onClick={() => setActiveSection('settings')}
+                          style={{ background: '#3b82f6', color: '#fff', border: 'none', padding: '0.3rem 0.7rem', borderRadius: '0.4rem', fontSize: '0.78rem', fontWeight: 600, cursor: 'pointer' }}
+                        >
+                          Sync Full LeetCode History →
+                        </button>
+                      </div>
+                    )}
 
                     {loadingProblems ? (
                       <p style={{ color: styles.textSecondary }}>Loading catalog...</p>
@@ -1564,7 +1611,9 @@ export default function App() {
                                 {p.difficulty}
                               </span>
                               {p.is_solved ? (
-                                <span style={{ color: '#10b981', fontSize: '0.78rem', fontWeight: 700 }}>Solved</span>
+                                <span style={{ color: p.solved_source === 'PLATFORM_ATTEMPT' ? '#f59e0b' : '#10b981', fontSize: '0.78rem', fontWeight: 700 }}>
+                                  {p.solved_source === 'PLATFORM_ATTEMPT' ? 'Solved (Platform)' : 'Solved (LeetCode)'}
+                                </span>
                               ) : (
                                 <button
                                   onClick={() => openFeedbackModal('solve', p.problem_id, p.title)}
@@ -1996,6 +2045,11 @@ export default function App() {
                               <div style={{ width: `${c.readiness_percentage}%`, background: c.readiness_percentage >= 70 ? '#10b981' : '#f59e0b', height: '100%' }} />
                             </div>
                             <p style={{ fontSize: '0.78rem', color: styles.textSecondary, margin: '0.4rem 0' }}>{c.description}</p>
+                            {c.topic_mastery_percentage != null && (
+                              <div style={{ fontSize: '0.74rem', color: styles.textSecondary, marginTop: '0.3rem' }}>
+                                Aligned Topic Mastery: <strong style={{ color: styles.textPrimary }}>{c.topic_mastery_percentage}%</strong>
+                              </div>
+                            )}
                             {c.unmet_prerequisites?.length > 0 ? (
                               <div style={{ fontSize: '0.74rem', color: '#f59e0b', marginTop: '0.4rem' }}>
                                 Focus next: <strong>{c.unmet_prerequisites.join(', ')}</strong>
@@ -2098,6 +2152,25 @@ export default function App() {
 
                       <button type="submit" disabled={syncing} style={{ background: '#4f46e5', color: '#fff', border: 'none', width: '100%', padding: '0.8rem', borderRadius: '0.5rem', fontWeight: 700, cursor: 'pointer' }}>
                         {syncing ? 'Saving & Syncing...' : 'Save Preferences'}
+                      </button>
+                    </form>
+
+                    <form onSubmit={handleFullSessionSync} style={{ background: styles.cardBg, border: `1px solid ${styles.cardBorder}`, padding: '1.75rem', borderRadius: '1rem' }}>
+                      <h4 style={{ margin: '0 0 0.5rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                        <RefreshCw size={18} color="#3b82f6" /> Sync All 600+ Solved Problems (LEETCODE_SESSION)
+                      </h4>
+                      <p style={{ fontSize: '0.82rem', color: styles.textSecondary, margin: '0 0 0.85rem', lineHeight: '1.45' }}>
+                        LeetCode&apos;s public API hides your older individual solved problems. Paste your browser&apos;s <code>LEETCODE_SESSION</code> cookie (used once, never stored) to sync all solved problems into your Problem Catalog &amp; Recommendation filter.
+                      </p>
+                      <input
+                        type="password"
+                        value={lcSessionCookie}
+                        onChange={(e) => setLcSessionCookie(e.target.value)}
+                        placeholder="Paste LEETCODE_SESSION cookie value..."
+                        style={{ width: '100%', boxSizing: 'border-box', background: styles.inputBg, border: `1px solid ${styles.cardBorder}`, color: styles.textPrimary, padding: '0.7rem', borderRadius: '0.5rem', marginBottom: '0.85rem', fontFamily: 'monospace', fontSize: '0.84rem' }}
+                      />
+                      <button type="submit" disabled={fullSyncing} style={{ background: '#3b82f6', color: '#fff', border: 'none', padding: '0.65rem 1.2rem', borderRadius: '0.5rem', fontWeight: 600, cursor: 'pointer' }}>
+                        {fullSyncing ? 'Syncing All Solved Problems...' : 'Sync Full Solved History'}
                       </button>
                     </form>
 
