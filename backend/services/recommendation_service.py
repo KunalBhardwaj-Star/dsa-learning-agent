@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import logging
 import math
 import uuid
@@ -12,9 +13,12 @@ from app.ml.context_engine import compute_decay_factor, construct_context_vector
 from backend.db.models import (
     Attempt,
     BanditParam,
+    CodeAnalysisFinding,
     DifficultyLevel,
+    LeetCodeSubmission,
     Problem,
     ProblemTopic,
+    RevisionSchedule,
     Topic,
     User,
     UserSkill,
@@ -97,6 +101,14 @@ def get_user_context_vector(user_or_id: Union[User, uuid.UUID, str], session: Se
         .all()
     )
 
+    recent_lc_subs = (
+        session.query(LeetCodeSubmission)
+        .filter_by(user_id=user_id)
+        .order_by(LeetCodeSubmission.submitted_at.desc())
+        .limit(25)
+        .all()
+    )
+
     if recent_attempts:
         acc_20 = float(sum(1 for a in recent_attempts if a.success) / len(recent_attempts))
         prob_ids = [a.frontend_question_id for a in recent_attempts]
@@ -111,6 +123,13 @@ def get_user_context_vector(user_or_id: Union[User, uuid.UUID, str], session: Se
             speed_ratios.append(ratio)
         z_speed = float(sum(speed_ratios) / len(speed_ratios))
         last_practiced_at = recent_attempts[0].created_at
+        if recent_lc_subs:
+            lc_acc = sum(1 for s in recent_lc_subs if s.status_code == "AC") / len(recent_lc_subs)
+            acc_20 = float(0.6 * acc_20 + 0.4 * lc_acc)
+    elif recent_lc_subs:
+        acc_20 = float(sum(1 for s in recent_lc_subs if s.status_code == "AC") / len(recent_lc_subs))
+        z_speed = 0.55
+        last_practiced_at = recent_lc_subs[0].submitted_at
     else:
         total_lc = user.total_solved or 0
         if total_lc > 0:
@@ -132,6 +151,20 @@ def get_user_context_vector(user_or_id: Union[User, uuid.UUID, str], session: Se
             acc_20 = 0.50
         z_speed = 0.50
         last_practiced_at = getattr(user, "last_synced_at", None)
+
+    inefficient_count = (
+        session.query(CodeAnalysisFinding)
+        .filter_by(user_id=user_id, complexity_tier="inefficient")
+        .count()
+    )
+    due_revisions_count = (
+        session.query(RevisionSchedule)
+        .filter(
+            RevisionSchedule.user_id == user_id,
+            RevisionSchedule.next_review_at <= datetime.now(timezone.utc),
+        )
+        .count()
+    )
 
     decay_factor = float(compute_decay_factor(last_practiced_at))
     contest_rating = float(user.contest_rating or 1500)
@@ -170,6 +203,8 @@ def get_user_context_vector(user_or_id: Union[User, uuid.UUID, str], session: Se
         "decay_factor": round(float(decay_factor), 3),
         "overall_skill_avg": overall_skill_avg,
         "weakest_topics": weakest_topics,
+        "inefficient_findings_count": inefficient_count,
+        "due_revisions_count": due_revisions_count,
         "skill_map": skill_map,
     }
 
@@ -461,4 +496,81 @@ def recommend_next_problem(
         "why_chosen": str(rationale),
         "top_5_rankings": top_5_rankings,
         "user_context": context_info,
+    }
+
+
+def evaluate_bandit_policies(n_learners: int = 5, n_rounds: int = 200, seed: int = 42) -> Dict[str, Any]:
+    """
+    Evaluates LinUCB vs LinearThompsonSampling vs RandomBaseline on the platform's
+    SyntheticLearner simulator and returns comparative cumulative regret metrics.
+    """
+    from bandit.policies.random_policy import RandomPolicy
+    from data.simulator import (
+        CONTEXT_DIM,
+        N_ARMS,
+        SyntheticLearner,
+        arm_to_topic_difficulty,
+        make_skill_population,
+    )
+
+    skills = make_skill_population(n_learners, seed=seed)
+
+    def oracle_best(learner: SyntheticLearner) -> float:
+        return max(learner.expected_reward(*arm_to_topic_difficulty(a)) for a in range(N_ARMS))
+
+    def eval_linear_policy(cls, **kwargs) -> float:
+        arms = list(range(N_ARMS))
+        all_regrets = np.zeros((n_learners, n_rounds))
+        for i, skill in enumerate(skills):
+            learner = SyntheticLearner(skill=skill, rng=np.random.default_rng(seed + i))
+            pol = cls(d=CONTEXT_DIM, **kwargs)
+            params = {a: {"matrix_a": np.eye(CONTEXT_DIM), "vector_b": np.zeros((CONTEXT_DIM, 1))} for a in arms}
+            for r in range(n_rounds):
+                ctx = learner.get_context()
+                best = oracle_best(learner)
+                arm, _, _ = pol.select_arm(ctx, arms, params)
+                chosen = learner.expected_reward(*arm_to_topic_difficulty(arm))
+                rew = learner.take_action(arm)
+                A, b = pol.update_arm(arm, ctx, rew, params[arm]["matrix_a"], params[arm]["vector_b"])
+                params[arm] = {"matrix_a": A, "vector_b": b}
+                all_regrets[i, r] = best - chosen
+        return float(np.cumsum(all_regrets.mean(axis=0))[-1])
+
+    rnd_regrets = np.zeros((n_learners, n_rounds))
+    for i, skill in enumerate(skills):
+        learner = SyntheticLearner(skill=skill, rng=np.random.default_rng(seed + i))
+        pol = RandomPolicy(N_ARMS, seed=seed + i)
+        for r in range(n_rounds):
+            ctx = learner.get_context()
+            best = oracle_best(learner)
+            arm = pol.select_arm(ctx)
+            chosen = learner.expected_reward(*arm_to_topic_difficulty(arm))
+            rew = learner.take_action(arm)
+            pol.update(arm, ctx, rew)
+            rnd_regrets[i, r] = best - chosen
+
+    random_cum = float(np.cumsum(rnd_regrets.mean(axis=0))[-1])
+    linucb_cum = eval_linear_policy(LinUCB, alpha=0.25)
+    ts_cum = eval_linear_policy(LinearThompsonSampling, v_scale=0.25, seed=seed)
+
+    return {
+        "n_learners": n_learners,
+        "n_rounds": n_rounds,
+        "policies": [
+            {
+                "name": "LinUCB (alpha=0.25)",
+                "cumulative_regret": round(linucb_cum, 2),
+                "regret_reduction_pct": round((1.0 - linucb_cum / random_cum) * 100.0, 1) if random_cum > 0 else 0.0,
+            },
+            {
+                "name": "LinearThompsonSampling (v=0.25)",
+                "cumulative_regret": round(ts_cum, 2),
+                "regret_reduction_pct": round((1.0 - ts_cum / random_cum) * 100.0, 1) if random_cum > 0 else 0.0,
+            },
+            {
+                "name": "RandomBaseline",
+                "cumulative_regret": round(random_cum, 2),
+                "regret_reduction_pct": 0.0,
+            },
+        ],
     }

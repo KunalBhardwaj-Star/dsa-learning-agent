@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from typing import List, Optional
 
 from sqlalchemy import (
+    BigInteger,
     Column,
     String,
     Integer,
@@ -242,4 +243,113 @@ class UserSolvedProblem(Base):
 
     user = relationship("User", back_populates="solved_problems")
     problem = relationship("Problem", back_populates="solved_by_users")
+
+
+class LeetCodeSubmission(Base):
+    __tablename__ = "leetcode_submissions"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    leetcode_submission_id = Column(BigInteger, nullable=False)
+    frontend_question_id = Column(Integer, ForeignKey("problems.frontend_question_id", ondelete="SET NULL"), nullable=True, index=True)
+    title = Column(String(255), nullable=False)
+    title_slug = Column(String(255), nullable=False, index=True)
+    status_display = Column(String(64), nullable=False)
+    status_code = Column(String(16), nullable=False, index=True)
+    lang = Column(String(40), nullable=True)
+    runtime_display = Column(String(40), nullable=True)
+    runtime_ms = Column(Integer, nullable=True)
+    memory_display = Column(String(40), nullable=True)
+    memory_mb = Column(Float, nullable=True)
+    submitted_at = Column(DateTime(timezone=True), nullable=False, index=True)
+    code_fetch_status = Column(String(20), default="PENDING", nullable=False, index=True)
+    analysis_status = Column(String(20), default="PENDING", nullable=False, index=True)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "leetcode_submission_id", name="uq_user_lc_submission"),
+    )
+
+    code_record = relationship("SubmissionCodeRecord", back_populates="submission", uselist=False, cascade="all, delete-orphan")
+
+
+class SubmissionCodeRecord(Base):
+    __tablename__ = "submission_code_records"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    submission_id = Column(UUID(as_uuid=True), ForeignKey("leetcode_submissions.id", ondelete="CASCADE"), nullable=False, unique=True)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    source_code = Column(Text, nullable=True)
+    runtime_percentile = Column(Float, nullable=True)
+    memory_percentile = Column(Float, nullable=True)
+    total_correct = Column(Integer, nullable=True)
+    total_testcases = Column(Integer, nullable=True)
+    runtime_error = Column(Text, nullable=True)
+    compile_error = Column(Text, nullable=True)
+    last_testcase = Column(Text, nullable=True)
+    retrieval_status = Column(String(20), nullable=False)  # SUCCESS | FAILED
+    error_message = Column(Text, nullable=True)
+    attempts_count = Column(Integer, default=1, nullable=False)
+    retrieved_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+    submission = relationship("LeetCodeSubmission", back_populates="code_record")
+
+
+class SyncJob(Base):
+    __tablename__ = "sync_jobs"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    job_type = Column(String(40), nullable=False)  # FULL_SUBMISSIONS | CODE_RETRIEVAL
+    status = Column(String(20), nullable=False, default="RUNNING")  # RUNNING | PAUSED | COMPLETED | FAILED
+    cursor_offset = Column(Integer, default=0, nullable=False)
+    last_key = Column(String(255), nullable=True)
+    total_discovered = Column(Integer, default=0, nullable=False)
+    total_inserted = Column(Integer, default=0, nullable=False)
+    total_skipped_dup = Column(Integer, default=0, nullable=False)
+    pages_fetched = Column(Integer, default=0, nullable=False)
+    error_message = Column(Text, nullable=True)
+    started_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class CodeAnalysisFinding(Base):
+    __tablename__ = "code_analysis_findings"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    submission_id = Column(UUID(as_uuid=True), ForeignKey("leetcode_submissions.id", ondelete="CASCADE"), nullable=False, unique=True)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    language = Column(String(40), nullable=True)
+    detected_patterns = Column(JSONB, nullable=False, default=list)
+    estimated_time_complexity = Column(String(40), nullable=False)
+    estimated_space_complexity = Column(String(40), nullable=False)
+    complexity_tier = Column(String(20), nullable=False)  # optimal | acceptable | inefficient
+    code_quality_score = Column(Float, nullable=False)
+    recurring_mistakes = Column(JSONB, nullable=False, default=list)
+    optimization_suggestions = Column(JSONB, nullable=False, default=list)
+    code_evidence = Column(JSONB, nullable=False, default=list)
+    summary = Column(Text, nullable=False)
+    analyzed_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class RevisionSchedule(Base):
+    __tablename__ = "revision_schedules"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    frontend_question_id = Column(Integer, ForeignKey("problems.frontend_question_id", ondelete="CASCADE"), nullable=False, index=True)
+    ease_factor = Column(Float, default=2.5, nullable=False)
+    interval_days = Column(Integer, default=1, nullable=False)
+    repetitions = Column(Integer, default=0, nullable=False)
+    priority_score = Column(Float, default=0.5, nullable=False)
+    reason = Column(Text, nullable=True)
+    status = Column(String(20), default="DUE", nullable=False)  # DUE | SCHEDULED | MASTERED
+    last_reviewed_at = Column(DateTime(timezone=True), nullable=True)
+    next_review_at = Column(DateTime(timezone=True), nullable=False, index=True)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "frontend_question_id", name="uq_user_revision_problem"),
+    )
 

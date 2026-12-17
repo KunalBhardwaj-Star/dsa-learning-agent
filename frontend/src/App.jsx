@@ -51,6 +51,10 @@ import {
   Target,
   Upload,
 } from 'lucide-react';
+import SidebarLayout from './components/SidebarLayout';
+import { OverviewView, RecommendationsView } from './components/ViewsMain';
+import { CodeAnalysisView, RevisionCenterView, AiLabView } from './components/ViewsIntelligence';
+import { ProblemsView, AnalyticsView, RoadmapView } from './components/ViewsCatalogAndAnalytics';
 
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:8000';
 const WS_BASE = API_BASE.replace(/^http/, 'ws');
@@ -124,6 +128,14 @@ export default function App() {
   const [lcSessionCookie, setLcSessionCookie] = useState('');
   const [fullSyncing, setFullSyncing] = useState(false);
 
+  // AI Lab (Phases 1-6 Automated Pipeline) State
+  const [aiReport, setAiReport] = useState(null);
+  const [banditEval, setBanditEval] = useState(null);
+  const [aiLoading, setAiLoading] = useState(false);
+  const [pipelineBusy, setPipelineBusy] = useState(false);
+  const [aiActionMsg, setAiActionMsg] = useState('');
+  const [aiLabCookie, setAiLabCookie] = useState('');
+
   // AI Interview State & WebSocket
   const [interview, setInterview] = useState(null);
   const [interviewType, setInterviewType] = useState('DSA');
@@ -166,6 +178,10 @@ export default function App() {
     localStorage.setItem('theme', nextTheme);
   };
 
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+  }, [theme]);
+
   // Fetch user on initial load if token exists
   useEffect(() => {
     if (token) {
@@ -191,7 +207,23 @@ export default function App() {
     if (authStep === 'dashboard' && activeSection === 'settings' && token) {
       fetchSyncAudit(token);
     }
+    if (authStep === 'dashboard' && (activeSection === 'ailab' || activeSection === 'analysis' || activeSection === 'revisions' || activeSection === 'overview' || activeSection === 'analytics') && token) {
+      fetchAiReport(token);
+    }
   }, [activeSection, strategy]);
+
+  // Poll AI Lab pipeline status every 2.5s while a background job is active
+  useEffect(() => {
+    const jobStatus = aiReport?.ingestion_and_code?.latest_sync_job?.status;
+    const isRunning = pipelineBusy || jobStatus === 'running' || jobStatus === 'pending';
+    if (authStep !== 'dashboard' || activeSection !== 'ailab' || !token || !isRunning) {
+      return;
+    }
+    const timer = setInterval(() => {
+      fetchAiReport(token);
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [authStep, activeSection, token, pipelineBusy, aiReport?.ingestion_and_code?.latest_sync_job?.status]);
 
   // Fetch problems when filters change
   useEffect(() => {
@@ -295,6 +327,7 @@ export default function App() {
     fetchAnalytics(authToken);
     fetchRoadmap(authToken);
     fetchInterviewHistory(authToken);
+    fetchAiReport(authToken);
   };
 
   const fetchRecommendation = async (authToken = token, strat = strategy) => {
@@ -367,6 +400,188 @@ export default function App() {
       }
     } catch (err) {
       console.error('Failed to fetch sync audit:', err);
+    }
+  };
+
+  const fetchAiReport = async (authToken = token) => {
+    try {
+      const res = await fetch(`${API_BASE}/ai-dashboard/report`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setAiReport(data);
+        const jobStatus = data?.ingestion_and_code?.latest_sync_job?.status;
+        if (jobStatus && jobStatus !== 'running' && jobStatus !== 'pending') {
+          setPipelineBusy(false);
+        }
+      }
+    } catch (err) {
+      console.error('Failed to fetch AI Lab report:', err);
+    }
+  };
+
+  const handleRunIngestion = async (e) => {
+    if (e) e.preventDefault();
+    const cookie = (aiLabCookie || lcSessionCookie || '').trim();
+    if (!cookie) {
+      setAiActionMsg('Please paste your LEETCODE_SESSION cookie first.');
+      return;
+    }
+    setPipelineBusy(true);
+    setAiActionMsg('Starting automated background pipeline (Ingestion → Code Fetch → AI Analysis → Profile & Revisions)...');
+    try {
+      const res = await fetch(`${API_BASE}/submissions/ingest`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          leetcode_session: cookie,
+          resume_job_id: aiReport?.ingestion_and_code?.latest_sync_job?.id || null,
+          max_pages: 500,
+          background: true,
+          auto_pipeline: true,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setAiActionMsg(data.detail || 'Ingestion failed.');
+        setPipelineBusy(false);
+      } else {
+        setAiActionMsg(data.message || 'Automated pipeline started in background.');
+        await fetchAiReport(token);
+      }
+    } catch (err) {
+      setAiActionMsg('Network error starting ingestion pipeline.');
+      setPipelineBusy(false);
+    }
+  };
+
+  const handleFetchCode = async () => {
+    const cookie = (aiLabCookie || lcSessionCookie || '').trim();
+    if (!cookie) {
+      setAiActionMsg('Please paste your LEETCODE_SESSION cookie to fetch source code.');
+      return;
+    }
+    setAiLoading(true);
+    setAiActionMsg('Fetching source code for pending submissions...');
+    try {
+      const res = await fetch(`${API_BASE}/submissions/fetch-code`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          leetcode_session: cookie,
+          batch_limit: 40,
+          fetch_all: true,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setAiActionMsg(data.detail || 'Code retrieval failed.');
+      } else {
+        setAiActionMsg(`Code retrieval finished: ${data.retrieved_now ?? 0} retrieved, ${data.pending_remaining ?? 0} pending.`);
+        await fetchAiReport(token);
+      }
+    } catch (err) {
+      setAiActionMsg('Network error fetching submission code.');
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  const handleRunAnalysis = async () => {
+    setAiLoading(true);
+    setAiActionMsg('Running AI code analysis on retrieved submissions...');
+    try {
+      const res = await fetch(`${API_BASE}/analysis/run`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          batch_limit: 200,
+          force: false,
+          process_all: true,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setAiActionMsg(data.detail || 'Code analysis failed.');
+      } else {
+        setAiActionMsg(`Analysis complete: ${data.analyzed_now ?? 0} submissions analyzed.`);
+        await fetchAiReport(token);
+      }
+    } catch (err) {
+      setAiActionMsg('Network error running AI code analysis.');
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  const handleSyncRevisions = async () => {
+    setAiLoading(true);
+    setAiActionMsg('Syncing spaced-repetition revision schedules...');
+    try {
+      const res = await fetch(`${API_BASE}/revisions/sync`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setAiActionMsg(`Revisions synced: ${data.created ?? 0} created, ${data.updated ?? 0} updated.`);
+        await fetchAiReport(token);
+      } else {
+        setAiActionMsg('Failed to sync revisions.');
+      }
+    } catch (err) {
+      setAiActionMsg('Network error syncing revisions.');
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  const handleCompleteRevision = async (frontendQuestionId, recallQuality) => {
+    try {
+      const res = await fetch(`${API_BASE}/revisions/complete`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          frontend_question_id: frontendQuestionId,
+          recall_quality: recallQuality,
+          time_spent_seconds: 600,
+        }),
+      });
+      if (res.ok) {
+        setAiActionMsg(`Recorded revision review for #${frontendQuestionId}.`);
+        await fetchAiReport(token);
+      }
+    } catch (err) {
+      console.error('Failed to complete revision:', err);
+    }
+  };
+
+  const handleEvaluateBandits = async () => {
+    setAiLoading(true);
+    try {
+      const res = await fetch(`${API_BASE}/recommendations/evaluate`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        setBanditEval(await res.json());
+      }
+    } catch (err) {
+      console.error('Failed to evaluate bandit policies:', err);
+    } finally {
+      setAiLoading(false);
     }
   };
 
@@ -1158,497 +1373,104 @@ export default function App() {
 
         {/* STEP 2: MAIN DASHBOARD & WORKSTATION */}
         {authStep === 'dashboard' && (
-          <motion.div
-            key="dashboard"
-            initial={{ opacity: 0, y: 12 }}
-            animate={{ opacity: 1, y: 0 }}
-            style={{ display: 'flex', flexDirection: 'column', flex: 1 }}
+          <SidebarLayout
+            theme={theme}
+            onToggleTheme={toggleTheme}
+            activeSection={activeSection}
+            onSelectSection={setActiveSection}
+            user={user}
+            syncing={syncing}
+            lastSyncTime={lastSyncTime ? lastSyncTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : null}
+            onSyncLeetCode={handleSyncLeetCode}
+            onLogout={handleLogout}
+            dueRevisionsCount={(aiReport?.due_revisions || []).filter((r) => r.is_due).length}
+            onQuickSearch={(q) => {
+              setProblemSearch(q);
+              setProblemPageOffset(0);
+              setActiveSection('problems');
+              if (token) fetchProblems(token, q);
+            }}
           >
-            {/* Header Navbar */}
-            <header
-              style={{
-                position: 'sticky',
-                top: 0,
-                zIndex: 50,
-                background: styles.navBg,
-                backdropFilter: 'blur(16px)',
-                borderBottom: `1px solid ${styles.cardBorder}`,
-                padding: '0.85rem 2rem',
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                gap: '1rem',
-                flexWrap: 'wrap',
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', cursor: 'pointer' }} onClick={() => setActiveSection('overview')}>
-                <div style={{ width: '32px', height: '32px', borderRadius: '0.5rem', background: 'linear-gradient(135deg, #6366f1 0%, #8b5cf6 100%)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#fff', fontWeight: 800, fontSize: '0.85rem' }}>
-                  DSA
-                </div>
-                <span style={{ fontWeight: 800, fontSize: '1.1rem', color: styles.textPrimary }}>
-                  DSA Learning Agent
-                </span>
-              </div>
+            <AnimatePresence mode="wait">
+              {activeSection === 'overview' && (
+                <OverviewView
+                  theme={theme}
+                  user={user}
+                  recommendation={recommendation}
+                  loadingRec={loadingRec}
+                  analytics={analytics}
+                  aiReport={aiReport}
+                  onNavigate={setActiveSection}
+                  onStartAttemptTimer={() => setAttemptStartTime(Date.now())}
+                />
+              )}
 
-              <nav style={{ display: 'flex', background: styles.subCardBg, padding: '0.3rem', borderRadius: '0.75rem', border: `1px solid ${styles.cardBorder}`, gap: '0.2rem', flexWrap: 'wrap' }}>
-                {['overview', 'recommendation', 'problems', 'interview', 'analytics', 'roadmap', 'settings'].map((tab) => (
-                  <button
-                    key={tab}
-                    onClick={() => setActiveSection(tab)}
-                    style={{
-                      background: activeSection === tab ? '#4f46e5' : 'transparent',
-                      color: activeSection === tab ? '#fff' : styles.textSecondary,
-                      border: 'none',
-                      padding: '0.45rem 0.85rem',
-                      borderRadius: '0.5rem',
-                      fontSize: '0.84rem',
-                      fontWeight: 600,
-                      cursor: 'pointer',
-                      textTransform: 'capitalize',
-                      transition: 'all 0.2s',
-                    }}
-                  >
-                    {tab === 'interview' ? 'AI Interview' : tab}
-                  </button>
-                ))}
-              </nav>
+              {activeSection === 'recommendation' && (
+                <RecommendationsView
+                  theme={theme}
+                  recommendation={recommendation}
+                  strategy={strategy}
+                  onChangeStrategy={setStrategy}
+                  loadingRec={loadingRec}
+                  onRefresh={() => fetchRecommendation(token, strategy)}
+                  showTop5={showTop5}
+                  onToggleTop5={() => setShowTop5(!showTop5)}
+                  attemptStartTime={attemptStartTime}
+                  elapsedSeconds={elapsedSeconds}
+                  formatTimer={formatTimer}
+                  onStartAttemptTimer={() => setAttemptStartTime(Date.now())}
+                  onOpenFeedbackModal={openFeedbackModal}
+                />
+              )}
 
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-                <ThemeToggle />
+              {activeSection === 'problems' && (
+                <ProblemsView
+                  theme={theme}
+                  user={user}
+                  analytics={analytics}
+                  problemsList={problemsList}
+                  problemsTotal={problemsTotal}
+                  loadingProblems={loadingProblems}
+                  problemSearch={problemSearch}
+                  problemTopicFilter={problemTopicFilter}
+                  problemDiffFilter={problemDiffFilter}
+                  problemStatusFilter={problemStatusFilter}
+                  problemPageOffset={problemPageOffset}
+                  onChangeSearch={setProblemSearch}
+                  onChangeTopic={setProblemTopicFilter}
+                  onChangeDiff={setProblemDiffFilter}
+                  onChangeStatus={setProblemStatusFilter}
+                  onChangeOffset={setProblemPageOffset}
+                  onSearch={() => {
+                    setProblemPageOffset(0);
+                    fetchProblems(token, problemSearch);
+                  }}
+                  onNavigate={setActiveSection}
+                  onOpenFeedbackModal={openFeedbackModal}
+                />
+              )}
 
-                {user && (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', background: styles.subCardBg, padding: '0.35rem 0.85rem', borderRadius: '2rem', border: `1px solid ${styles.cardBorder}` }}>
-                    <span style={{ color: styles.textPrimary, fontWeight: 600, fontSize: '0.84rem' }}>{user.leetcode_handle || user.username}</span>
-                    <span style={{ fontSize: '0.78rem', color: styles.textSecondary, borderLeft: `1px solid ${styles.cardBorder}`, paddingLeft: '0.5rem' }}>
-                      Rating: <strong style={{ color: '#f59e0b' }}>{user.contest_rating}</strong>
-                    </span>
-                    <span style={{ fontSize: '0.78rem', color: '#fb923c', display: 'flex', alignItems: 'center', gap: '0.2rem', fontWeight: 700 }}>
-                      <Flame size={13} /> {user.current_streak || 0}d
-                    </span>
-                  </div>
-                )}
+              {activeSection === 'analysis' && (
+                <CodeAnalysisView
+                  theme={theme}
+                  aiReport={aiReport}
+                  aiLoading={aiLoading}
+                  aiActionMsg={aiActionMsg}
+                  onRunAnalysis={handleRunAnalysis}
+                  onRefresh={() => fetchAiReport(token)}
+                />
+              )}
 
-                <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end' }}>
-                  <motion.button
-                    whileHover={{ scale: 1.03 }}
-                    whileTap={{ scale: 0.97 }}
-                    onClick={handleSyncLeetCode}
-                    disabled={syncing}
-                    style={{ background: '#10b981', color: '#fff', border: 'none', padding: '0.5rem 0.95rem', borderRadius: '0.5rem', fontWeight: 600, fontSize: '0.84rem', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '0.4rem' }}
-                  >
-                    <RefreshCw className={syncing ? 'animate-spin' : ''} size={14} />
-                    {syncing ? 'Syncing...' : 'Sync Stats'}
-                  </motion.button>
-                  {lastSyncTime && (
-                    <span style={{ fontSize: '0.68rem', color: styles.textSecondary, marginTop: '0.15rem' }}>
-                      Synced {lastSyncTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                    </span>
-                  )}
-                </div>
-
-                <button
-                  onClick={handleLogout}
-                  style={{ background: 'transparent', border: 'none', color: styles.textSecondary, cursor: 'pointer', padding: '0.4rem' }}
-                  title="Logout"
-                >
-                  <LogOut size={18} />
-                </button>
-              </div>
-            </header>
-
-            {/* Main Content */}
-            <main style={{ padding: '1.75rem 2rem', maxWidth: '1450px', margin: '0 auto', width: '100%', boxSizing: 'border-box', flex: 1 }}>
-              <AnimatePresence mode="wait">
-                {/* SECTION A: OVERVIEW */}
-                {activeSection === 'overview' && (
-                  <motion.div
-                    key="overview"
-                    initial={{ opacity: 0, y: 10 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -10 }}
-                    style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}
-                  >
-                    <div style={{ background: styles.cardBg, border: `1px solid ${styles.cardBorder}`, padding: '1.5rem', borderRadius: '1rem', boxShadow: styles.glow }}>
-                      <h3 style={{ fontSize: '1.1rem', display: 'flex', alignItems: 'center', gap: '0.5rem', color: styles.textPrimary, margin: 0 }}>
-                        <UserIcon color="#10b981" size={18} /> Profile Overview
-                      </h3>
-
-                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: '1rem', marginTop: '1rem' }}>
-                        {[
-                          { label: 'TOTAL SOLVED', val: user?.total_solved ?? '—', color: styles.textPrimary },
-                          { label: 'EASY SOLVED', val: user?.easy_solved ?? '—', color: '#10b981' },
-                          { label: 'MEDIUM SOLVED', val: user?.medium_solved ?? '—', color: '#f59e0b' },
-                          { label: 'HARD SOLVED', val: user?.hard_solved ?? '—', color: '#ef4444' },
-                          { label: 'CONTEST RATING', val: user?.contest_rating ?? '—', color: '#8b5cf6' },
-                          { label: 'STREAK (DAYS)', val: user?.current_streak ?? 0, color: '#fb923c' },
-                        ].map((stat) => (
-                          <div
-                            key={stat.label}
-                            style={{ background: styles.subCardBg, padding: '1.15rem', borderRadius: '0.75rem', textAlign: 'center', border: `1px solid ${styles.cardBorder}` }}
-                          >
-                            <span style={{ fontSize: '0.72rem', color: styles.textSecondary, fontWeight: 700 }}>{stat.label}</span>
-                            <h2 style={{ fontSize: '2rem', color: stat.color, marginTop: '0.25rem', fontWeight: 800, margin: 0 }}>{stat.val}</h2>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: '1.5rem' }}>
-                      <div style={{ background: styles.cardBg, border: `1px solid ${styles.cardBorder}`, padding: '1.5rem', borderRadius: '1rem' }}>
-                        <h3 style={{ fontSize: '1.1rem', display: 'flex', alignItems: 'center', gap: '0.5rem', color: styles.textPrimary, margin: 0 }}>
-                          <Sparkles color="#3b82f6" size={18} /> Next Recommended Problem
-                        </h3>
-                        {loadingRec && !recommendation ? (
-                          <p style={{ color: styles.textSecondary, marginTop: '1.25rem' }}>Computing adaptive recommendation...</p>
-                        ) : recommendation ? (
-                          <div style={{ background: styles.subCardBg, padding: '1.25rem', borderRadius: '0.75rem', border: `1px solid ${styles.cardBorder}`, marginTop: '1rem' }}>
-                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem' }}>
-                              <h2 style={{ fontSize: '1.15rem', color: styles.textPrimary, fontWeight: 700, margin: 0 }}>
-                                #{recommendation.problem_id}. {recommendation.title}
-                              </h2>
-                              <span style={{ background: getDiffColor(recommendation.difficulty).bg, color: getDiffColor(recommendation.difficulty).text, padding: '0.25rem 0.6rem', borderRadius: '999px', fontSize: '0.75rem', fontWeight: 700 }}>
-                                {recommendation.difficulty}
-                              </span>
-                            </div>
-                            <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', marginTop: '0.6rem' }}>
-                              {(recommendation.topics || []).map((t) => (
-                                <span key={t} style={{ fontSize: '0.72rem', padding: '0.18rem 0.5rem', borderRadius: '0.35rem', background: 'rgba(99, 102, 241, 0.15)', color: '#818cf8', fontWeight: 600 }}>
-                                  {t}
-                                </span>
-                              ))}
-                            </div>
-                            <p style={{ margin: '0.85rem 0', fontSize: '0.88rem', color: styles.textSecondary, lineHeight: '1.5' }}>
-                              {recommendation.why_chosen}
-                            </p>
-                            <button
-                              onClick={() => setActiveSection('recommendation')}
-                              style={{ background: '#3b82f6', color: '#fff', border: 'none', width: '100%', padding: '0.65rem', borderRadius: '0.5rem', fontWeight: 600, cursor: 'pointer' }}
-                            >
-                              Open Recommendation Details
-                            </button>
-                          </div>
-                        ) : (
-                          <p style={{ color: styles.textSecondary, marginTop: '1rem' }}>No recommendation loaded yet.</p>
-                        )}
-                      </div>
-
-                      <div style={{ background: styles.cardBg, border: `1px solid ${styles.cardBorder}`, padding: '1.5rem', borderRadius: '1rem' }}>
-                        <h3 style={{ fontSize: '1.1rem', display: 'flex', alignItems: 'center', gap: '0.5rem', color: styles.textPrimary, margin: 0 }}>
-                          <Award color="#8b5cf6" size={18} /> Skill Matrix Competency (0–100)
-                        </h3>
-                        <div style={{ width: '100%', height: '250px', marginTop: '0.5rem' }}>
-                          <ResponsiveContainer width="100%" height="100%">
-                            <RadarChart
-                              data={(analytics?.radar_data || []).map((d) => ({
-                                ...d,
-                                score: d.score <= 1 ? Math.round(d.score * 100) : d.score,
-                              }))}
-                            >
-                              <PolarGrid stroke={isDark ? '#334155' : '#cbd5e1'} />
-                              <PolarAngleAxis dataKey="topic" stroke={styles.textSecondary} tick={{ fill: styles.textSecondary, fontSize: 10 }} />
-                              <PolarRadiusAxis domain={[0, 100]} tick={false} axisLine={false} />
-                              <Radar name="Competency" dataKey="score" stroke="#8b5cf6" fill="#8b5cf6" fillOpacity={0.4} />
-                              <Tooltip />
-                            </RadarChart>
-                          </ResponsiveContainer>
-                        </div>
-                      </div>
-                    </div>
-                  </motion.div>
-                )}
-
-                {/* SECTION B: RECOMMENDATION ENGINE */}
-                {activeSection === 'recommendation' && (
-                  <motion.div
-                    key="recommendation"
-                    initial={{ opacity: 0, y: 10 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -10 }}
-                    style={{ maxWidth: '900px', margin: '0 auto', background: styles.cardBg, border: `1px solid ${styles.cardBorder}`, padding: '2rem', borderRadius: '1rem', boxShadow: styles.glow }}
-                  >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem', marginBottom: '1rem' }}>
-                      <h3 style={{ fontSize: '1.25rem', display: 'flex', alignItems: 'center', gap: '0.5rem', color: styles.textPrimary, margin: 0 }}>
-                        <Sparkles color="#3b82f6" size={22} /> Adaptive Bandit Recommendation
-                      </h3>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                        <span style={{ fontSize: '0.78rem', color: styles.textSecondary, fontWeight: 600 }}>Policy:</span>
-                        <select
-                          value={strategy}
-                          onChange={(e) => setStrategy(e.target.value)}
-                          style={{ background: styles.inputBg, border: `1px solid ${styles.cardBorder}`, color: styles.textPrimary, padding: '0.4rem 0.75rem', borderRadius: '0.5rem', fontSize: '0.84rem' }}
-                        >
-                          <option value="linucb">LinUCB (Recommended)</option>
-                          <option value="thompson">Linear Thompson Sampling</option>
-                        </select>
-                        <button
-                          onClick={() => fetchRecommendation(token, strategy)}
-                          disabled={loadingRec}
-                          style={{ background: styles.subCardBg, border: `1px solid ${styles.cardBorder}`, color: styles.textPrimary, padding: '0.4rem 0.75rem', borderRadius: '0.5rem', cursor: 'pointer', fontSize: '0.82rem', fontWeight: 600 }}
-                        >
-                          {loadingRec ? 'Refreshing...' : 'Refresh'}
-                        </button>
-                      </div>
-                    </div>
-
-                    {recommendation ? (
-                      <>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: styles.subCardBg, padding: '1.25rem', borderRadius: '0.75rem', border: `1px solid ${styles.cardBorder}` }}>
-                          <div>
-                            <h2 style={{ fontSize: '1.3rem', color: styles.textPrimary, margin: 0, fontWeight: 700 }}>
-                              #{recommendation.problem_id}. {recommendation.title}
-                            </h2>
-                            <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', marginTop: '0.55rem' }}>
-                              {(recommendation.topics || []).map((t) => (
-                                <span key={t} style={{ fontSize: '0.75rem', padding: '0.2rem 0.55rem', borderRadius: '0.35rem', background: 'rgba(99, 102, 241, 0.16)', color: '#818cf8', fontWeight: 600 }}>
-                                  {t}
-                                </span>
-                              ))}
-                              <span style={{ fontSize: '0.75rem', color: styles.textSecondary, display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
-                                <Clock size={12} /> Est. {recommendation.expected_time_minutes || 25} min
-                              </span>
-                            </div>
-                          </div>
-                          <span style={{ background: getDiffColor(recommendation.difficulty).bg, color: getDiffColor(recommendation.difficulty).text, padding: '0.35rem 0.85rem', borderRadius: '999px', fontSize: '0.82rem', fontWeight: 700 }}>
-                            {recommendation.difficulty}
-                          </span>
-                        </div>
-
-                        <div style={{ background: isDark ? '#1e293b' : '#e0e7ff', padding: '1rem 1.25rem', borderRadius: '0.75rem', marginTop: '1rem', borderLeft: '4px solid #3b82f6' }}>
-                          <strong style={{ color: '#3b82f6', display: 'block', marginBottom: '0.25rem' }}>Selection Rationale ({recommendation.strategy?.toUpperCase()}):</strong>
-                          <p style={{ margin: 0, fontSize: '0.9rem', color: styles.textPrimary, lineHeight: '1.5' }}>{recommendation.why_chosen}</p>
-                        </div>
-
-                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: '0.9rem', margin: '1.25rem 0' }}>
-                          <div style={{ background: styles.subCardBg, padding: '0.95rem', borderRadius: '0.75rem', border: `1px solid ${styles.cardBorder}` }}>
-                            <span style={{ fontSize: '0.72rem', color: styles.textSecondary, fontWeight: 700 }}>THETA REWARD</span>
-                            <div style={{ fontWeight: 800, color: '#3b82f6', fontSize: '1.35rem', marginTop: '0.2rem' }}>{recommendation.theta_reward}</div>
-                          </div>
-                          <div style={{ background: styles.subCardBg, padding: '0.95rem', borderRadius: '0.75rem', border: `1px solid ${styles.cardBorder}` }}>
-                            <span style={{ fontSize: '0.72rem', color: styles.textSecondary, fontWeight: 700 }}>EXPLORATION BONUS</span>
-                            <div style={{ fontWeight: 800, color: '#8b5cf6', fontSize: '1.35rem', marginTop: '0.2rem' }}>{recommendation.exploration_bonus}</div>
-                          </div>
-                          <div style={{ background: styles.subCardBg, padding: '0.95rem', borderRadius: '0.75rem', border: `1px solid ${styles.cardBorder}` }}>
-                            <span style={{ fontSize: '0.72rem', color: styles.textSecondary, fontWeight: 700 }}>ZPD WEAKNESS FIT</span>
-                            <div style={{ fontWeight: 800, color: '#f59e0b', fontSize: '1.35rem', marginTop: '0.2rem' }}>{recommendation.pedagogical_bonus ?? 0}</div>
-                          </div>
-                          <div style={{ background: styles.subCardBg, padding: '0.95rem', borderRadius: '0.75rem', border: `1px solid ${styles.cardBorder}` }}>
-                            <span style={{ fontSize: '0.72rem', color: styles.textSecondary, fontWeight: 700 }}>COMBINED SCORE</span>
-                            <div style={{ fontWeight: 800, color: '#10b981', fontSize: '1.35rem', marginTop: '0.2rem' }}>{recommendation.ucb_score}</div>
-                          </div>
-                        </div>
-
-                        {recommendation.top_5_rankings && (
-                          <div style={{ marginBottom: '1.25rem', background: styles.subCardBg, borderRadius: '0.75rem', border: `1px solid ${styles.cardBorder}`, overflow: 'hidden' }}>
-                            <button
-                              onClick={() => setShowTop5(!showTop5)}
-                              style={{ width: '100%', background: 'none', border: 'none', padding: '0.85rem 1rem', color: styles.textSecondary, cursor: 'pointer', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.85rem', fontWeight: 600 }}
-                            >
-                              <span style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                                <ListOrdered size={16} color="#8b5cf6" /> Top 5 Ranked Candidates (Unsolved Pool: {recommendation.candidate_pool_size})
-                              </span>
-                              {showTop5 ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
-                            </button>
-                            {showTop5 && (
-                              <div style={{ borderTop: `1px solid ${styles.cardBorder}`, padding: '0.75rem 1rem' }}>
-                                {recommendation.top_5_rankings.map((rank, i) => (
-                                  <div key={rank.arm_id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.45rem 0', borderBottom: i < recommendation.top_5_rankings.length - 1 ? `1px solid ${styles.cardBorder}` : 'none', fontSize: '0.85rem', color: styles.textPrimary }}>
-                                    <span>
-                                      #{i + 1}. <strong>{rank.title}</strong> (#{rank.arm_id}) · <span style={{ color: getDiffColor(rank.difficulty).text }}>{rank.difficulty}</span> · {(rank.topics || []).join(', ')}
-                                    </span>
-                                    <strong style={{ color: '#10b981' }}>{rank.ucb_score}</strong>
-                                  </div>
-                                ))}
-                              </div>
-                            )}
-                          </div>
-                        )}
-
-                        <div style={{ display: 'flex', gap: '0.75rem', marginTop: '1.25rem', flexWrap: 'wrap', alignItems: 'center' }}>
-                          <a
-                            href={`https://leetcode.com/problems/${recommendation.title_slug}/`}
-                            target="_blank"
-                            rel="noreferrer"
-                            onClick={() => setAttemptStartTime(Date.now())}
-                            style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: '0.4rem', padding: '0.7rem 1.25rem', background: '#10b981', color: '#fff', fontWeight: 700, borderRadius: '0.5rem' }}
-                          >
-                            Solve on LeetCode <ExternalLink size={14} />
-                          </a>
-                          {attemptStartTime && (
-                            <span style={{ fontSize: '0.82rem', color: '#f59e0b', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
-                              <Clock size={14} /> Timer: {formatTimer(elapsedSeconds)}
-                            </span>
-                          )}
-                          <button
-                            style={{ padding: '0.7rem 1.25rem', background: '#4f46e5', color: '#fff', border: 'none', borderRadius: '0.5rem', fontWeight: 600, cursor: 'pointer' }}
-                            onClick={() => openFeedbackModal('solve')}
-                          >
-                            Mark Solved
-                          </button>
-                          <button
-                            style={{ background: '#ef4444', color: '#fff', border: 'none', padding: '0.7rem 1.25rem', borderRadius: '0.5rem', fontWeight: 600, cursor: 'pointer' }}
-                            onClick={() => openFeedbackModal('mark_failed')}
-                          >
-                            Mark Failed
-                          </button>
-                          <button
-                            style={{ background: styles.subCardBg, border: `1px solid ${styles.cardBorder}`, padding: '0.7rem 1.25rem', color: styles.textPrimary, borderRadius: '0.5rem', fontWeight: 600, cursor: 'pointer' }}
-                            onClick={() => openFeedbackModal('skip')}
-                          >
-                            Skip Candidate
-                          </button>
-                        </div>
-                      </>
-                    ) : (
-                      <p style={{ color: styles.textSecondary }}>Loading recommendation...</p>
-                    )}
-                  </motion.div>
-                )}
-
-                {/* SECTION B2: DSA PROBLEM CATALOG BROWSER */}
-                {activeSection === 'problems' && (
-                  <motion.div
-                    key="problems"
-                    initial={{ opacity: 0, y: 10 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -10 }}
-                    style={{ background: styles.cardBg, border: `1px solid ${styles.cardBorder}`, padding: '1.5rem', borderRadius: '1rem', boxShadow: styles.glow }}
-                  >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem', marginBottom: '1.25rem' }}>
-                      <h3 style={{ margin: 0, fontSize: '1.2rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                        <Target color="#3b82f6" size={20} /> DSA Problem Catalog ({problemsTotal} matching)
-                      </h3>
-                      <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', background: styles.inputBg, border: `1px solid ${styles.cardBorder}`, borderRadius: '0.5rem', padding: '0 0.6rem' }}>
-                          <Search size={14} color={styles.textSecondary} />
-                          <input
-                            type="text"
-                            value={problemSearch}
-                            onChange={(e) => setProblemSearch(e.target.value)}
-                            onKeyDown={(e) => e.key === 'Enter' && fetchProblems(token, problemSearch)}
-                            placeholder="Search title..."
-                            style={{ background: 'transparent', border: 'none', color: styles.textPrimary, padding: '0.45rem 0.5rem', outline: 'none', fontSize: '0.85rem' }}
-                          />
-                        </div>
-                        <select
-                          value={problemTopicFilter}
-                          onChange={(e) => { setProblemPageOffset(0); setProblemTopicFilter(e.target.value); }}
-                          style={{ background: styles.inputBg, border: `1px solid ${styles.cardBorder}`, color: styles.textPrimary, padding: '0.45rem 0.65rem', borderRadius: '0.5rem', fontSize: '0.84rem' }}
-                        >
-                          <option value="">All Topics</option>
-                          {Object.keys(analytics?.skills || {}).map((t) => (
-                            <option key={t} value={t}>{t}</option>
-                          ))}
-                        </select>
-                        <select
-                          value={problemDiffFilter}
-                          onChange={(e) => { setProblemPageOffset(0); setProblemDiffFilter(e.target.value); }}
-                          style={{ background: styles.inputBg, border: `1px solid ${styles.cardBorder}`, color: styles.textPrimary, padding: '0.45rem 0.65rem', borderRadius: '0.5rem', fontSize: '0.84rem' }}
-                        >
-                          <option value="">All Difficulties</option>
-                          <option value="Easy">Easy</option>
-                          <option value="Medium">Medium</option>
-                          <option value="Hard">Hard</option>
-                        </select>
-                        <select
-                          value={problemStatusFilter}
-                          onChange={(e) => { setProblemPageOffset(0); setProblemStatusFilter(e.target.value); }}
-                          style={{ background: styles.inputBg, border: `1px solid ${styles.cardBorder}`, color: styles.textPrimary, padding: '0.45rem 0.65rem', borderRadius: '0.5rem', fontSize: '0.84rem' }}
-                        >
-                          <option value="unsolved">Unsolved</option>
-                          <option value="leetcode_solved">Solved on LeetCode</option>
-                          <option value="platform_solved">Solved on Platform</option>
-                          <option value="solved">All Solved</option>
-                          <option value="">All Status</option>
-                        </select>
-                        <button
-                          onClick={() => { setProblemPageOffset(0); fetchProblems(token, problemSearch); }}
-                          style={{ background: '#4f46e5', color: '#fff', border: 'none', padding: '0.45rem 0.85rem', borderRadius: '0.5rem', fontWeight: 600, cursor: 'pointer', fontSize: '0.84rem' }}
-                        >
-                          Search
-                        </button>
-                      </div>
-                    </div>
-
-                    {(problemStatusFilter === 'solved' || problemStatusFilter === 'leetcode_solved' || problemStatusFilter === 'platform_solved') && user && (
-                      <div style={{ background: isDark ? 'rgba(59, 130, 246, 0.12)' : '#eff6ff', border: '1px solid rgba(59, 130, 246, 0.35)', borderRadius: '0.6rem', padding: '0.65rem 1rem', marginBottom: '1rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem', fontSize: '0.82rem' }}>
-                        <span style={{ color: styles.textSecondary }}>
-                          Showing <strong style={{ color: styles.textPrimary }}>{problemsTotal}</strong> tracked problem(s) · LeetCode profile total: <strong style={{ color: '#10b981' }}>{user.total_solved}</strong> · Platform-only solves: <strong style={{ color: '#f59e0b' }}>{user.platform_only_solved_count ?? 0}</strong>.
-                        </span>
-                        <button
-                          onClick={() => setActiveSection('settings')}
-                          style={{ background: '#3b82f6', color: '#fff', border: 'none', padding: '0.3rem 0.7rem', borderRadius: '0.4rem', fontSize: '0.78rem', fontWeight: 600, cursor: 'pointer' }}
-                        >
-                          Sync Full LeetCode History →
-                        </button>
-                      </div>
-                    )}
-
-                    {loadingProblems ? (
-                      <p style={{ color: styles.textSecondary }}>Loading catalog...</p>
-                    ) : (
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
-                        {problemsList.map((p) => (
-                          <div key={p.problem_id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.75rem 1rem', background: styles.subCardBg, border: `1px solid ${styles.cardBorder}`, borderRadius: '0.6rem', gap: '1rem', flexWrap: 'wrap' }}>
-                            <div>
-                              <a
-                                href={`https://leetcode.com/problems/${p.title_slug}/`}
-                                target="_blank"
-                                rel="noreferrer"
-                                style={{ color: styles.textPrimary, textDecoration: 'none', fontWeight: 600, fontSize: '0.92rem' }}
-                              >
-                                #{p.problem_id}. {p.title} <ExternalLink size={12} style={{ verticalAlign: 'middle', opacity: 0.7 }} />
-                              </a>
-                              <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap', marginTop: '0.3rem' }}>
-                                {(p.topics || []).map((t) => (
-                                  <span key={t} style={{ fontSize: '0.7rem', padding: '0.12rem 0.45rem', borderRadius: '0.3rem', background: 'rgba(99, 102, 241, 0.14)', color: '#818cf8' }}>
-                                    {t}
-                                  </span>
-                                ))}
-                              </div>
-                            </div>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
-                              <span style={{ background: getDiffColor(p.difficulty).bg, color: getDiffColor(p.difficulty).text, padding: '0.2rem 0.6rem', borderRadius: '999px', fontSize: '0.75rem', fontWeight: 700 }}>
-                                {p.difficulty}
-                              </span>
-                              {p.is_solved ? (
-                                <span style={{ color: p.solved_source === 'PLATFORM_ATTEMPT' ? '#f59e0b' : '#10b981', fontSize: '0.78rem', fontWeight: 700 }}>
-                                  {p.solved_source === 'PLATFORM_ATTEMPT' ? 'Solved (Platform)' : 'Solved (LeetCode)'}
-                                </span>
-                              ) : (
-                                <button
-                                  onClick={() => openFeedbackModal('solve', p.problem_id, p.title)}
-                                  style={{ background: '#4f46e5', color: '#fff', border: 'none', padding: '0.35rem 0.7rem', borderRadius: '0.4rem', fontSize: '0.78rem', fontWeight: 600, cursor: 'pointer' }}
-                                >
-                                  Log Attempt
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '1rem' }}>
-                      <button
-                        disabled={problemPageOffset === 0}
-                        onClick={() => setProblemPageOffset(Math.max(0, problemPageOffset - 20))}
-                        style={{ background: styles.subCardBg, border: `1px solid ${styles.cardBorder}`, color: styles.textPrimary, padding: '0.45rem 0.9rem', borderRadius: '0.5rem', cursor: 'pointer', opacity: problemPageOffset === 0 ? 0.4 : 1 }}
-                      >
-                        Previous
-                      </button>
-                      <span style={{ fontSize: '0.82rem', color: styles.textSecondary }}>
-                        Showing {problemsTotal === 0 ? 0 : problemPageOffset + 1}–{Math.min(problemsTotal, problemPageOffset + 20)} of {problemsTotal}
-                      </span>
-                      <button
-                        disabled={problemPageOffset + 20 >= problemsTotal}
-                        onClick={() => setProblemPageOffset(problemPageOffset + 20)}
-                        style={{ background: styles.subCardBg, border: `1px solid ${styles.cardBorder}`, color: styles.textPrimary, padding: '0.45rem 0.9rem', borderRadius: '0.5rem', cursor: 'pointer', opacity: problemPageOffset + 20 >= problemsTotal ? 0.4 : 1 }}
-                      >
-                        Next
-                      </button>
-                    </div>
-                  </motion.div>
-                )}
+              {activeSection === 'revisions' && (
+                <RevisionCenterView
+                  theme={theme}
+                  aiReport={aiReport}
+                  aiLoading={aiLoading}
+                  aiActionMsg={aiActionMsg}
+                  onSyncRevisions={handleSyncRevisions}
+                  onCompleteRevision={handleCompleteRevision}
+                />
+              )}
 
                 {/* SECTION C: AI MOCK INTERVIEW WORKSTATION */}
                 {activeSection === 'interview' && (
@@ -1890,221 +1712,38 @@ export default function App() {
                   </motion.div>
                 )}
 
-                {/* SECTION D: ANALYTICS */}
-                {activeSection === 'analytics' && (
-                  <motion.div
-                    key="analytics"
-                    initial={{ opacity: 0, y: 10 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -10 }}
-                    style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}
-                  >
-                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: '1rem' }}>
-                      {[
-                        { label: 'PLATFORM ACCURACY', val: analytics ? `${Math.round((analytics.overall_accuracy || 0) * 100)}%` : '—', color: '#10b981' },
-                        { label: 'TOTAL ATTEMPTS', val: analytics?.total_attempts ?? 0, color: '#3b82f6' },
-                        { label: 'AVG BANDIT REWARD', val: analytics?.average_reward ?? 0, color: '#8b5cf6' },
-                        { label: 'AVG SOLVE TIME', val: `${analytics?.average_time_minutes ?? 0}m`, color: '#f59e0b' },
-                        { label: 'AVG INTERVIEW', val: analytics?.completed_interviews_count ? `${Math.round((analytics.average_interview_score || 0) * 100)}%` : '—', color: '#ec4899' },
-                      ].map((kpi) => (
-                        <div key={kpi.label} style={{ background: styles.cardBg, border: `1px solid ${styles.cardBorder}`, padding: '1rem', borderRadius: '0.85rem', textAlign: 'center' }}>
-                          <span style={{ fontSize: '0.72rem', color: styles.textSecondary, fontWeight: 700 }}>{kpi.label}</span>
-                          <div style={{ fontSize: '1.7rem', fontWeight: 800, color: kpi.color, marginTop: '0.2rem' }}>{kpi.val}</div>
-                        </div>
-                      ))}
-                    </div>
+              {activeSection === 'analytics' && (
+                <AnalyticsView
+                  theme={theme}
+                  analytics={analytics}
+                  aiReport={aiReport}
+                  interviewHistory={interviewHistory}
+                />
+              )}
 
-                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(380px, 1fr))', gap: '1.5rem' }}>
-                      <div style={{ background: styles.cardBg, border: `1px solid ${styles.cardBorder}`, padding: '1.5rem', borderRadius: '1rem' }}>
-                        <h3 style={{ fontSize: '1.1rem', marginTop: 0, marginBottom: '1rem', color: styles.textPrimary }}>Topic Mastery Scores</h3>
-                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.6rem' }}>
-                          {Object.entries(analytics?.skills || {}).map(([topic, score]) => (
-                            <div key={topic} style={{ padding: '0.65rem 0.85rem', background: styles.subCardBg, border: `1px solid ${styles.cardBorder}`, borderRadius: '0.5rem', fontSize: '0.83rem' }}>
-                              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                                <span style={{ color: styles.textSecondary }}>{topic}</span>
-                                <strong style={{ color: score >= 0.7 ? '#10b981' : score >= 0.5 ? '#f59e0b' : '#ef4444' }}>{Math.round(score * 100)}%</strong>
-                              </div>
-                              <div style={{ width: '100%', background: isDark ? '#1e293b' : '#cbd5e1', height: '5px', borderRadius: '3px', marginTop: '0.35rem', overflow: 'hidden' }}>
-                                <div style={{ width: `${Math.min(100, Math.round(score * 100))}%`, background: score >= 0.7 ? '#10b981' : score >= 0.5 ? '#f59e0b' : '#ef4444', height: '100%' }} />
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
+              {activeSection === 'roadmap' && (
+                <RoadmapView theme={theme} roadmap={roadmap} />
+              )}
 
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
-                        <div style={{ background: styles.cardBg, border: `1px solid ${styles.cardBorder}`, padding: '1.5rem', borderRadius: '1rem' }}>
-                          <h3 style={{ fontSize: '1.1rem', marginTop: 0, marginBottom: '0.75rem', color: styles.textPrimary }}>Competency Radar (0–100)</h3>
-                          <div style={{ width: '100%', height: '270px' }}>
-                            <ResponsiveContainer width="100%" height="100%">
-                              <RadarChart
-                                data={(analytics?.radar_data || []).map((d) => ({
-                                  ...d,
-                                  score: d.score <= 1 ? Math.round(d.score * 100) : d.score,
-                                }))}
-                              >
-                                <PolarGrid stroke={isDark ? '#334155' : '#cbd5e1'} />
-                                <PolarAngleAxis dataKey="topic" stroke={styles.textSecondary} tick={{ fill: styles.textSecondary, fontSize: 11 }} />
-                                <PolarRadiusAxis domain={[0, 100]} tick={false} axisLine={false} />
-                                <Radar name="Competency" dataKey="score" stroke="#8b5cf6" fill="#8b5cf6" fillOpacity={0.4} />
-                                <Tooltip />
-                              </RadarChart>
-                            </ResponsiveContainer>
-                          </div>
-                        </div>
-
-                        <div style={{ background: styles.cardBg, border: `1px solid ${styles.cardBorder}`, padding: '1.25rem', borderRadius: '1rem' }}>
-                          <h4 style={{ margin: '0 0 0.75rem', fontSize: '0.95rem', color: styles.textPrimary }}>Accuracy by Difficulty (On-Platform)</h4>
-                          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '0.65rem' }}>
-                            {['Easy', 'Medium', 'Hard'].map((d) => {
-                              const st = analytics?.accuracy_by_difficulty?.[d] || { attempts: 0, correct: 0, accuracy: 0 };
-                              return (
-                                <div key={d} style={{ background: styles.subCardBg, padding: '0.75rem', borderRadius: '0.5rem', textAlign: 'center', border: `1px solid ${styles.cardBorder}` }}>
-                                  <div style={{ fontSize: '0.75rem', fontWeight: 700, color: getDiffColor(d).text }}>{d}</div>
-                                  <div style={{ fontSize: '1.25rem', fontWeight: 800, marginTop: '0.15rem' }}>{st.attempts ? `${Math.round(st.accuracy * 100)}%` : '—'}</div>
-                                  <div style={{ fontSize: '0.72rem', color: styles.textSecondary }}>{st.correct}/{st.attempts} solved</div>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Recent Attempts & Mock Interview History */}
-                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(380px, 1fr))', gap: '1.5rem' }}>
-                      <div style={{ background: styles.cardBg, border: `1px solid ${styles.cardBorder}`, padding: '1.25rem', borderRadius: '1rem' }}>
-                        <h3 style={{ fontSize: '1rem', marginTop: 0, marginBottom: '0.85rem', color: styles.textPrimary }}>Recent Problem Attempts</h3>
-                        {(analytics?.recent_attempts || []).length === 0 ? (
-                          <p style={{ color: styles.textSecondary, fontSize: '0.85rem' }}>No platform attempts logged yet.</p>
-                        ) : (
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-                            {analytics.recent_attempts.slice(0, 8).map((a) => (
-                              <div key={a.attempt_id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.6rem 0.8rem', background: styles.subCardBg, borderRadius: '0.5rem', fontSize: '0.83rem' }}>
-                                <span>
-                                  <strong>#{a.problem_id} {a.title}</strong> · <span style={{ color: getDiffColor(a.difficulty).text }}>{a.difficulty}</span>
-                                </span>
-                                <span style={{ color: a.success ? '#10b981' : '#ef4444', fontWeight: 700 }}>
-                                  {a.success ? 'Solved' : 'Failed'} ({Math.round((a.time_spent_seconds || 0) / 60)}m · R:{a.computed_reward ?? '—'})
-                                </span>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-
-                      <div style={{ background: styles.cardBg, border: `1px solid ${styles.cardBorder}`, padding: '1.25rem', borderRadius: '1rem' }}>
-                        <h3 style={{ fontSize: '1rem', marginTop: 0, marginBottom: '0.85rem', color: styles.textPrimary }}>Mock Interview History</h3>
-                        {interviewHistory.length === 0 ? (
-                          <p style={{ color: styles.textSecondary, fontSize: '0.85rem' }}>No mock interviews completed yet.</p>
-                        ) : (
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-                            {interviewHistory.slice(0, 8).map((m) => (
-                              <div key={m.interview_id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.6rem 0.8rem', background: styles.subCardBg, borderRadius: '0.5rem', fontSize: '0.83rem' }}>
-                                <div>
-                                  <strong>{m.problems?.[0]?.title || m.interview_type}</strong>
-                                  <div style={{ fontSize: '0.74rem', color: styles.textSecondary }}>
-                                    {(m.target_topics || []).join(', ')} · {m.status}
-                                  </div>
-                                </div>
-                                <strong style={{ color: m.overall_performance_index >= 0.7 ? '#10b981' : '#f59e0b' }}>
-                                  {m.overall_performance_index != null ? `${Math.round(m.overall_performance_index * 100)}/100` : m.status}
-                                </strong>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  </motion.div>
-                )}
-
-                {/* SECTION E: ROADMAP */}
-                {activeSection === 'roadmap' && (
-                  <motion.div
-                    key="roadmap"
-                    initial={{ opacity: 0, y: 10 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -10 }}
-                    style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}
-                  >
-                    <div style={{ background: styles.cardBg, border: `1px solid ${styles.cardBorder}`, padding: '1.5rem', borderRadius: '1rem' }}>
-                      <h3 style={{ fontSize: '1.2rem', color: styles.textPrimary, marginTop: 0, marginBottom: '1.25rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                        <Briefcase color="#10b981" size={22} /> Target Company Readiness Index
-                      </h3>
-                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '1rem' }}>
-                        {(roadmap?.target_companies || []).map((c) => (
-                          <div key={c.company} style={{ background: styles.subCardBg, border: `1px solid ${styles.cardBorder}`, borderRadius: '0.75rem', padding: '1.25rem' }}>
-                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                              <h4 style={{ fontSize: '1.05rem', color: styles.textPrimary, margin: 0 }}>{c.company}</h4>
-                              <span style={{ fontSize: '1.45rem', fontWeight: 800, color: c.readiness_percentage >= 70 ? '#10b981' : '#f59e0b' }}>
-                                {c.readiness_percentage}%
-                              </span>
-                            </div>
-                            <div style={{ width: '100%', background: isDark ? '#1e293b' : '#cbd5e1', height: '6px', borderRadius: '3px', overflow: 'hidden', margin: '0.65rem 0' }}>
-                              <div style={{ width: `${c.readiness_percentage}%`, background: c.readiness_percentage >= 70 ? '#10b981' : '#f59e0b', height: '100%' }} />
-                            </div>
-                            <p style={{ fontSize: '0.78rem', color: styles.textSecondary, margin: '0.4rem 0' }}>{c.description}</p>
-                            {c.topic_mastery_percentage != null && (
-                              <div style={{ fontSize: '0.74rem', color: styles.textSecondary, marginTop: '0.3rem' }}>
-                                Aligned Topic Mastery: <strong style={{ color: styles.textPrimary }}>{c.topic_mastery_percentage}%</strong>
-                              </div>
-                            )}
-                            {c.unmet_prerequisites?.length > 0 ? (
-                              <div style={{ fontSize: '0.74rem', color: '#f59e0b', marginTop: '0.4rem' }}>
-                                Focus next: <strong>{c.unmet_prerequisites.join(', ')}</strong>
-                              </div>
-                            ) : (
-                              <div style={{ fontSize: '0.74rem', color: '#10b981', marginTop: '0.4rem', fontWeight: 600 }}>
-                                All key topic prerequisites met
-                              </div>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div style={{ background: styles.cardBg, border: `1px solid ${styles.cardBorder}`, padding: '1.5rem', borderRadius: '1rem' }}>
-                      <h3 style={{ fontSize: '1.15rem', marginTop: 0, marginBottom: '1rem', color: styles.textPrimary }}>Priority Skill Gaps & Practice Plan</h3>
-                      {(roadmap?.skill_gap || []).length === 0 ? (
-                        <p style={{ color: '#10b981', margin: 0 }}>All tracked topics are above 75% mastery!</p>
-                      ) : (
-                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '1rem' }}>
-                          {roadmap.skill_gap.map((gap) => (
-                            <div key={gap.topic} style={{ background: styles.subCardBg, border: `1px solid ${styles.cardBorder}`, borderRadius: '0.75rem', padding: '1.1rem' }}>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                <strong>{gap.topic}</strong>
-                                <span style={{ color: '#f59e0b', fontWeight: 700, fontSize: '0.85rem' }}>
-                                  {Math.round(gap.current_mastery * 100)}% → {Math.round(gap.target_mastery * 100)}%
-                                </span>
-                              </div>
-                              <div style={{ width: '100%', background: isDark ? '#1e293b' : '#cbd5e1', height: '5px', borderRadius: '3px', margin: '0.5rem 0 0.75rem', overflow: 'hidden' }}>
-                                <div style={{ width: `${Math.round(gap.current_mastery * 100)}%`, background: '#f59e0b', height: '100%' }} />
-                              </div>
-                              <div style={{ fontSize: '0.75rem', color: styles.textSecondary, marginBottom: '0.4rem' }}>
-                                Recommended {gap.recommended_difficulty} Practice:
-                              </div>
-                              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem' }}>
-                                {(gap.practice_problems || []).map((pp) => (
-                                  <a
-                                    key={pp.problem_id}
-                                    href={`https://leetcode.com/problems/${pp.title_slug}/`}
-                                    target="_blank"
-                                    rel="noreferrer"
-                                    style={{ fontSize: '0.8rem', color: '#818cf8', textDecoration: 'none', display: 'flex', justifyContent: 'space-between' }}
-                                  >
-                                    <span>#{pp.problem_id} {pp.title}</span>
-                                    <span style={{ color: getDiffColor(pp.difficulty).text }}>{pp.difficulty}</span>
-                                  </a>
-                                ))}
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  </motion.div>
-                )}
+              {activeSection === 'ailab' && (
+                <AiLabView
+                  theme={theme}
+                  aiReport={aiReport}
+                  banditEval={banditEval}
+                  aiLoading={aiLoading}
+                  pipelineBusy={pipelineBusy}
+                  aiActionMsg={aiActionMsg}
+                  aiLabCookie={aiLabCookie}
+                  onChangeCookie={setAiLabCookie}
+                  onRunIngestion={handleRunIngestion}
+                  onFetchCode={handleFetchCode}
+                  onRunAnalysis={handleRunAnalysis}
+                  onSyncRevisions={handleSyncRevisions}
+                  onRefresh={() => fetchAiReport(token)}
+                  onCompleteRevision={handleCompleteRevision}
+                  onEvaluateBandits={handleEvaluateBandits}
+                />
+              )}
 
                 {/* SECTION F: SETTINGS */}
                 {activeSection === 'settings' && (
@@ -2207,8 +1846,7 @@ export default function App() {
                   </motion.div>
                 )}
               </AnimatePresence>
-            </main>
-          </motion.div>
+          </SidebarLayout>
         )}
       </AnimatePresence>
 

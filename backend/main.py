@@ -34,6 +34,11 @@ from backend.db.models import (
     DifficultyLevel,
     UserSolvedProblem,
     InterviewStatus,
+    LeetCodeSubmission,
+    SubmissionCodeRecord,
+    SyncJob,
+    CodeAnalysisFinding,
+    RevisionSchedule,
 )
 from backend.services.auth_service import (
     register_user,
@@ -42,7 +47,11 @@ from backend.services.auth_service import (
     SECRET_KEY,
     ALGORITHM,
 )
-from backend.services.recommendation_service import recommend_next_problem, get_user_context_vector
+from backend.services.recommendation_service import (
+    recommend_next_problem,
+    get_user_context_vector,
+    evaluate_bandit_policies,
+)
 from backend.services.attempt_service import record_problem_attempt
 from backend.services.leetcode_sync import (
     sync_leetcode_activity,
@@ -50,6 +59,23 @@ from backend.services.leetcode_sync import (
     import_solved_problems,
     sync_full_solved_with_session,
 )
+from backend.services.submission_ingestion_service import (
+    ingest_leetcode_submissions,
+    retrieve_submission_codes_async,
+    retrieve_all_pending_codes_async,
+    get_ingestion_and_code_status,
+)
+from backend.services.code_analysis_service import (
+    run_pending_code_analysis,
+    get_code_analysis_summary,
+)
+from backend.services.learning_profile_service import build_learning_profile
+from backend.services.revision_service import (
+    sync_revision_schedule,
+    get_due_revisions,
+    record_revision_outcome,
+)
+from backend.services.pipeline_service import trigger_full_pipeline_background
 from backend.services.mock_interview_service import (
     create_mock_interview,
     generate_socratic_response,
@@ -161,6 +187,35 @@ class ImportSolvedRequest(BaseModel):
 class FullSessionSyncRequest(BaseModel):
     leetcode_session: str
     csrf_token: Optional[str] = None
+
+
+class SubmissionIngestRequest(BaseModel):
+    leetcode_session: Optional[str] = None
+    csrf_token: Optional[str] = None
+    resume_job_id: Optional[str] = None
+    max_pages: Optional[int] = 500
+    background: Optional[bool] = False
+    auto_pipeline: Optional[bool] = False
+
+
+class CodeRetrievalRequest(BaseModel):
+    leetcode_session: str
+    csrf_token: Optional[str] = None
+    batch_limit: Optional[int] = 40
+    include_failed: Optional[bool] = True
+    fetch_all: Optional[bool] = False
+
+
+class CodeAnalysisRequest(BaseModel):
+    batch_limit: Optional[int] = 200
+    force: Optional[bool] = False
+    process_all: Optional[bool] = True
+
+
+class RevisionOutcomeRequest(BaseModel):
+    frontend_question_id: int
+    recall_quality: int = 4
+    time_spent_seconds: Optional[int] = 600
 
 
 # ------------------------------------------------------------------
@@ -880,6 +935,209 @@ def sync_full_leetcode_solved(
     if res.get("status") == "error":
         raise HTTPException(status_code=400, detail=res.get("message", "Full sync failed."))
     return res
+
+
+# --- PHASE 1-6: SUBMISSION INGESTION, ASYNC CODE RETRIEVAL, AI ANALYSIS, PROFILE & REVISION ---
+
+@app.post("/submissions/ingest")
+@app.post("/api/v1/submissions/ingest")
+def ingest_submissions_endpoint(
+    req: SubmissionIngestRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if req.background or req.auto_pipeline:
+        trigger_full_pipeline_background(
+            user_id=user.id,
+            leetcode_session=req.leetcode_session,
+            csrf_token=req.csrf_token,
+            resume_job_id=req.resume_job_id,
+            max_pages=max(1, min(500, req.max_pages or 500)),
+        )
+        return {
+            "status": "started",
+            "message": "Automated pipeline started in background (Ingestion -> Code Fetch -> AI Analysis -> Revisions).",
+            "coverage": get_ingestion_and_code_status(user=user, session=db),
+        }
+
+    return ingest_leetcode_submissions(
+        user=user,
+        session=db,
+        leetcode_session=req.leetcode_session,
+        csrf_token=req.csrf_token,
+        resume_job_id=req.resume_job_id,
+        max_pages=max(1, min(500, req.max_pages or 500)),
+    )
+
+
+@app.post("/submissions/fetch-code")
+@app.post("/api/v1/submissions/fetch-code")
+async def fetch_submission_codes_endpoint(
+    req: CodeRetrievalRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if req.fetch_all:
+        return await retrieve_all_pending_codes_async(
+            user=user,
+            session=db,
+            leetcode_session=req.leetcode_session,
+            csrf_token=req.csrf_token,
+            batch_size=max(1, min(100, req.batch_limit or 40)),
+        )
+
+    return await retrieve_submission_codes_async(
+        user=user,
+        session=db,
+        leetcode_session=req.leetcode_session,
+        csrf_token=req.csrf_token,
+        batch_limit=max(1, min(100, req.batch_limit or 40)),
+        include_failed=bool(req.include_failed),
+    )
+
+
+@app.get("/submissions/status")
+@app.get("/api/v1/submissions/status")
+def get_submission_ingestion_status(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return get_ingestion_and_code_status(user=user, session=db)
+
+
+@app.get("/submissions")
+@app.get("/api/v1/submissions")
+def list_user_submissions(
+    status_code: Optional[str] = Query(None),
+    code_fetch_status: Optional[str] = Query(None),
+    limit: int = Query(25, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    q = db.query(LeetCodeSubmission).filter_by(user_id=user.id)
+    if status_code:
+        q = q.filter(LeetCodeSubmission.status_code == status_code.strip().upper())
+    if code_fetch_status:
+        q = q.filter(LeetCodeSubmission.code_fetch_status == code_fetch_status.strip().upper())
+
+    total = q.count()
+    items = q.order_by(LeetCodeSubmission.submitted_at.desc()).offset(offset).limit(limit).all()
+    return {
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "items": [
+            {
+                "id": str(s.id),
+                "leetcode_submission_id": s.leetcode_submission_id,
+                "problem_id": s.frontend_question_id,
+                "title": s.title,
+                "title_slug": s.title_slug,
+                "status_display": s.status_display,
+                "status_code": s.status_code,
+                "lang": s.lang,
+                "runtime_display": s.runtime_display,
+                "memory_display": s.memory_display,
+                "submitted_at": s.submitted_at.isoformat(),
+                "code_fetch_status": s.code_fetch_status,
+                "analysis_status": s.analysis_status,
+            }
+            for s in items
+        ],
+    }
+
+
+@app.post("/analysis/run")
+@app.post("/api/v1/analysis/run")
+def run_code_analysis_endpoint(
+    req: CodeAnalysisRequest = Body(default=CodeAnalysisRequest()),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return run_pending_code_analysis(
+        user=user,
+        session=db,
+        batch_limit=max(1, min(200, req.batch_limit or 200)),
+        force=bool(req.force),
+        process_all=bool(req.process_all),
+    )
+
+
+@app.get("/analysis/summary")
+@app.get("/api/v1/analysis/summary")
+def get_code_analysis_summary_endpoint(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return get_code_analysis_summary(user=user, session=db)
+
+
+@app.get("/learning-profile/me")
+@app.get("/api/v1/learning-profile/me")
+def get_learning_profile_endpoint(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return build_learning_profile(user=user, session=db)
+
+
+@app.post("/revisions/sync")
+@app.post("/api/v1/revisions/sync")
+def sync_revisions_endpoint(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return sync_revision_schedule(user=user, session=db)
+
+
+@app.get("/revisions/due")
+@app.get("/api/v1/revisions/due")
+def get_due_revisions_endpoint(
+    limit: int = Query(20, ge=1, le=100),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return {"items": get_due_revisions(user=user, session=db, limit=limit)}
+
+
+@app.post("/revisions/complete")
+@app.post("/api/v1/revisions/complete")
+def complete_revision_endpoint(
+    req: RevisionOutcomeRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return record_revision_outcome(
+        user=user,
+        frontend_question_id=req.frontend_question_id,
+        recall_quality=req.recall_quality,
+        time_spent_seconds=req.time_spent_seconds or 600,
+        session=db,
+    )
+
+
+@app.get("/recommendations/evaluate")
+@app.get("/api/v1/recommendations/evaluate")
+def evaluate_recommendations_endpoint(
+    n_learners: int = Query(5, ge=2, le=20),
+    n_rounds: int = Query(200, ge=50, le=500),
+    user: User = Depends(get_current_user),
+):
+    return evaluate_bandit_policies(n_learners=n_learners, n_rounds=n_rounds)
+
+
+@app.get("/ai-dashboard/report")
+@app.get("/api/v1/ai-dashboard/report")
+def get_ai_dashboard_report(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return {
+        "ingestion_and_code": get_ingestion_and_code_status(user=user, session=db),
+        "learning_profile": build_learning_profile(user=user, session=db),
+        "due_revisions": get_due_revisions(user=user, session=db, limit=15),
+    }
 
 
 @app.get("/users/me/sync-audit")
