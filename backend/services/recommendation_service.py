@@ -12,7 +12,6 @@ from app.ml.bandit import LinUCB, LinearThompsonSampling
 from app.ml.context_engine import compute_decay_factor, construct_context_vector
 from backend.db.models import (
     Attempt,
-    BanditParam,
     CodeAnalysisFinding,
     DifficultyLevel,
     LeetCodeSubmission,
@@ -21,10 +20,12 @@ from backend.db.models import (
     RevisionSchedule,
     Topic,
     User,
+    UserBanditParam,
     UserSkill,
     UserSolvedProblem,
 )
 from backend.services.attempt_service import get_consecutive_failures
+from backend.services.prerequisite_graph import evaluate_candidate_readiness
 
 logger = logging.getLogger("RecommendationService")
 
@@ -167,7 +168,7 @@ def get_user_context_vector(user_or_id: Union[User, uuid.UUID, str], session: Se
     )
 
     decay_factor = float(compute_decay_factor(last_practiced_at))
-    contest_rating = float(user.contest_rating or 1500)
+    contest_rating = float(user.contest_rating) if user.contest_rating is not None else 1200.0
 
     x_ut = construct_context_vector(
         acc_20=acc_20,
@@ -217,12 +218,20 @@ def _pedagogical_score(
     total_solved: int,
     acc_20: float,
     recently_failed_ids: set,
+    due_revision_ids: Optional[set] = None,
 ) -> Dict[str, Any]:
     """
-    Computes difficulty-aware + topic-weakness alignment bonus so bandit selection
-    respects the learner's Zone of Proximal Development (ZPD) and targets weaknesses.
+    Computes difficulty-aware + topic-weakness + prerequisite-readiness alignment bonus
+    so bandit selection respects the learner's Zone of Proximal Development (ZPD) and
+    concept prerequisite graph.
     """
     diff_str = problem.difficulty.value if hasattr(problem.difficulty, "value") else str(problem.difficulty)
+
+    readiness = evaluate_candidate_readiness(
+        problem_topics=problem_topics,
+        user_skill_map=user_skill_map,
+        total_solved=total_solved,
+    )
 
     # 1. Topic weakness alignment
     if problem_topics:
@@ -230,7 +239,6 @@ def _pedagogical_score(
         min_topic_skill = min(topic_scores)
         weakest_idx = topic_scores.index(min_topic_skill)
         focus_topic = problem_topics[weakest_idx]
-        # Stronger boost for genuinely weak topics (< 0.70) so global bandit priors don't drown out personal weaknesses
         weakness_boost = max(0.0, 0.75 - min_topic_skill) * 1.65
     else:
         min_topic_skill = 0.50
@@ -243,32 +251,38 @@ def _pedagogical_score(
     elif min_topic_skill < 0.72:
         local_target = "Medium"
     else:
-        local_target = "Hard" if target_difficulty == "Hard" else "Medium"
+        local_target = "Hard" if (target_difficulty == "Hard" or (total_solved >= 200 and acc_20 >= 0.65)) else "Medium"
 
     # Also enforce global cold-start / accuracy safety
     if total_solved < 25 or acc_20 < 0.45:
         local_target = "Easy"
 
+    is_experienced = total_solved >= 150 and acc_20 >= 0.55
     diff_bonus_table = {
         ("Easy", "Easy"): 0.22,
         ("Easy", "Medium"): 0.06,
         ("Easy", "Hard"): -0.35,
-        ("Medium", "Easy"): 0.10,
-        ("Medium", "Medium"): 0.24,
-        ("Medium", "Hard"): -0.10,
-        ("Hard", "Easy"): -0.05,
-        ("Hard", "Medium"): 0.16,
-        ("Hard", "Hard"): 0.25,
+        ("Medium", "Easy"): -0.25 if is_experienced else 0.05,
+        ("Medium", "Medium"): 0.26,
+        ("Medium", "Hard"): 0.04 if is_experienced else -0.10,
+        ("Hard", "Easy"): -0.35,
+        ("Hard", "Medium"): 0.14,
+        ("Hard", "Hard"): 0.28,
     }
     diff_bonus = diff_bonus_table.get((local_target, diff_str), 0.0)
 
-    # 3. Mild classic-problem preference on cold start (avoids always picking #4064)
+    # 3. Prerequisite readiness & gradual concept introduction
+    prereq_adj = 0.12 if readiness["prerequisites_met"] else (-0.45 * len(readiness["missing_prerequisites"]))
+    novelty_adj = -0.18 if readiness["unfamiliar_concepts"] >= 2 else 0.0
+    revision_boost = 0.15 if (due_revision_ids and problem.frontend_question_id in due_revision_ids) else 0.0
+
+    # 4. Mild classic-problem preference on cold start
     classic_prior = 0.04 / (1.0 + math.log1p(max(1, problem.frontend_question_id)) / 3.0)
 
-    # 4. Slight cooldown on problems just failed once/twice unless struggling mode kicks in
+    # 5. Slight cooldown on problems just failed once/twice unless struggling mode kicks in
     cooldown = -0.08 if problem.frontend_question_id in recently_failed_ids else 0.0
 
-    total_pedagogical = weakness_boost + diff_bonus + classic_prior + cooldown
+    total_pedagogical = weakness_boost + diff_bonus + prereq_adj + novelty_adj + revision_boost + classic_prior + cooldown
     return {
         "pedagogical_bonus": float(total_pedagogical),
         "weakness_boost": float(weakness_boost),
@@ -276,6 +290,10 @@ def _pedagogical_score(
         "focus_topic": focus_topic,
         "focus_topic_skill": float(min_topic_skill),
         "local_target_difficulty": local_target,
+        "prerequisites_met": readiness["prerequisites_met"],
+        "missing_prerequisites": readiness["missing_prerequisites"],
+        "readiness_score": readiness["readiness_score"],
+        "is_cold_start_appropriate": readiness["is_cold_start_appropriate"],
     }
 
 
@@ -304,6 +322,16 @@ def recommend_next_problem(
         int(qid)
         for (qid,) in session.query(UserSolvedProblem.frontend_question_id).filter_by(user_id=user.id).all()
     }
+    solved_qids.update(
+        int(qid)
+        for (qid,) in session.query(LeetCodeSubmission.frontend_question_id)
+        .filter(
+            LeetCodeSubmission.user_id == user.id,
+            LeetCodeSubmission.status_code == "AC",
+            LeetCodeSubmission.frontend_question_id.isnot(None),
+        )
+        .all()
+    )
     solved_qids.update(
         int(qid)
         for (qid,) in session.query(Attempt.frontend_question_id).filter_by(user_id=user.id, success=True).all()
@@ -384,12 +412,78 @@ def recommend_next_problem(
     for qid, tname in topic_rows:
         prob_topic_map.setdefault(int(qid), []).append(str(tname))
 
+    total_solved_eff = max(len(solved_qids), user.total_solved or 0)
+    due_revision_ids = {
+        int(qid)
+        for (qid,) in session.query(RevisionSchedule.frontend_question_id)
+        .filter(
+            RevisionSchedule.user_id == user.id,
+            RevisionSchedule.next_review_at <= datetime.now(timezone.utc),
+        )
+        .all()
+    }
+
+    # Pre-ranking prerequisite & cold-start readiness filter (preserves fallback if too strict)
+    prereq_filtered = []
+    for p in unsolved_problems:
+        r_info = evaluate_candidate_readiness(
+            problem_topics=prob_topic_map.get(int(p.frontend_question_id), []),
+            user_skill_map=user_skill_map,
+            total_solved=total_solved_eff,
+        )
+        if r_info["prerequisites_met"] and r_info["is_cold_start_appropriate"]:
+            prereq_filtered.append(p)
+    if prereq_filtered:
+        unsolved_problems = prereq_filtered
+
     candidate_arms = [int(p.frontend_question_id) for p in unsolved_problems]
     prob_by_id = {int(p.frontend_question_id): p for p in unsolved_problems}
 
-    # 5. Query Bandit parameters from DB
-    params_rows = session.query(BanditParam).filter(BanditParam.arm_id.in_(candidate_arms)).all()
+    # 5. Query Per-User Bandit parameters from DB (isolated per user)
+    params_rows = (
+        session.query(UserBanditParam)
+        .filter(UserBanditParam.user_id == user.id, UserBanditParam.arm_id.in_(candidate_arms))
+        .all()
+    )
     bandit_params = {int(bp.arm_id): {"matrix_a": bp.matrix_a, "vector_b": bp.vector_b} for bp in params_rows}
+
+    # Generalized Hybrid LinUCB Prior: aggregate this user's own learned UserBanditParam rows
+    # + their own Attempt/LeetCodeSubmission outcomes so untouched arms generalize from
+    # the user's actual learning history (and remain 0.0 for brand-new cold-start users).
+    all_user_bp = session.query(UserBanditParam).filter_by(user_id=user.id).all()
+    shared_A = np.eye(8, dtype=np.float64)
+    shared_b = np.zeros((8, 1), dtype=np.float64)
+    has_shared_history = False
+
+    for bp in all_user_bp:
+        A_i = np.asarray(bp.matrix_a, dtype=np.float64)
+        b_i = np.asarray(bp.vector_b, dtype=np.float64).reshape((8, 1))
+        if np.any(b_i):
+            shared_A += (A_i - np.eye(8, dtype=np.float64))
+            shared_b += b_i
+            has_shared_history = True
+
+    if not has_shared_history:
+        # Derive empirical reward prior from user's own Attempt or LeetCodeSubmission history
+        user_atts = session.query(Attempt).filter_by(user_id=user.id).order_by(Attempt.created_at.desc()).limit(30).all()
+        if user_atts:
+            avg_r = sum(float(a.computed_reward if a.computed_reward is not None else (0.75 if a.success else -0.25)) for a in user_atts) / len(user_atts)
+            shared_A += len(user_atts) * (x_ut @ x_ut.T) * 0.25
+            shared_b += len(user_atts) * avg_r * x_ut * 0.25
+            has_shared_history = True
+        else:
+            lc_recent = session.query(LeetCodeSubmission).filter_by(user_id=user.id).order_by(LeetCodeSubmission.submitted_at.desc()).limit(40).all()
+            if lc_recent:
+                ac_ratio = sum(1 for s in lc_recent if s.status_code == "AC") / len(lc_recent)
+                emp_r = 0.2 + 0.9 * ac_ratio
+                shared_A += 3.0 * (x_ut @ x_ut.T)
+                shared_b += 3.0 * emp_r * x_ut
+                has_shared_history = True
+
+    shared_theta_reward = 0.0
+    if has_shared_history:
+        shared_theta = np.linalg.solve(shared_A + np.eye(8, dtype=np.float64) * 1e-6, shared_b)
+        shared_theta_reward = float((shared_theta.T @ x_ut).item())
 
     # Adaptive alpha: tighten exploration slightly when struggling so recommendations stay grounded
     adjusted_alpha = float(max(0.08, alpha - (consecutive_failures * 0.04)))
@@ -403,6 +497,18 @@ def recommend_next_problem(
         strategy_used = "linucb"
 
     bandit_details = bandit.score_arms(x_ut, candidate_arms, bandit_params)
+    if has_shared_history and abs(shared_theta_reward) > 1e-9:
+        for qid in candidate_arms:
+            if qid not in bandit_params:
+                p_topics = prob_topic_map.get(qid, [])
+                topic_align = (
+                    sum(user_skill_map.get(t.lower(), 0.35) for t in p_topics) / len(p_topics)
+                    if p_topics
+                    else 0.5
+                )
+                arm_prior_reward = shared_theta_reward * (0.75 + 0.5 * topic_align)
+                bandit_details[qid]["expected_reward"] = arm_prior_reward
+                bandit_details[qid]["ucb_score"] = arm_prior_reward + bandit_details[qid]["exploration_bonus"]
 
     # 6. Combine real bandit score with Pedagogical ZPD alignment
     target_difficulty = _determine_target_difficulty(
@@ -422,9 +528,10 @@ def recommend_next_problem(
             problem_topics=p_topics,
             user_skill_map=user_skill_map,
             target_difficulty=target_difficulty,
-            total_solved=max(len(solved_qids), user.total_solved or 0),
+            total_solved=total_solved_eff,
             acc_20=context_info["acc_20"],
             recently_failed_ids=recently_failed_ids,
+            due_revision_ids=due_revision_ids,
         )
         b_info = bandit_details[qid]
         combined_scores[qid] = float(b_info["ucb_score"] + ped["pedagogical_bonus"])
@@ -475,6 +582,66 @@ def recommend_next_problem(
             }
         )
 
+    if total_solved_eff < 25:
+        learner_tier = "Beginner (Cold-Start)"
+    elif total_solved_eff < 200 or context_info["acc_20"] < 0.60:
+        learner_tier = "Intermediate"
+    else:
+        learner_tier = "Advanced"
+
+    runner_up = top_5_rankings[1] if len(top_5_rankings) > 1 else None
+    if runner_up:
+        margin = round(float(combined_scores[best_arm_id] - runner_up["ucb_score"]), 4)
+        why_more_appropriate = (
+            f"Ranked #1 ({round(float(combined_scores[best_arm_id]), 4)}) ahead of #{runner_up['arm_id']} "
+            f"{runner_up['title']} ({runner_up['ucb_score']}, +{margin} margin) due to stronger "
+            f"{focus_topic} weakness alignment ({topic_skill_score:.0%}) and {best_ped['local_target_difficulty']} ZPD fit."
+        )
+    else:
+        why_more_appropriate = f"Top eligible candidate in your {best_ped['local_target_difficulty']} ZPD pool."
+
+    expected_outcome = (
+        f"Strengthens {focus_topic} ({topic_skill_score:.0%} -> ~{min(98, round(topic_skill_score * 100) + 4)}%) "
+        f"at {diff_str} difficulty with {best_ped['readiness_score']:.0%} prerequisite readiness."
+    )
+
+    # Relevant recent attempts/submissions on the targeted topic
+    topic_problem_ids = {
+        int(qid)
+        for qid, tlist in prob_topic_map.items()
+        if focus_topic in tlist
+    }
+    relevant_history = []
+    if topic_problem_ids:
+        for s in (
+            session.query(LeetCodeSubmission)
+            .filter(
+                LeetCodeSubmission.user_id == user.id,
+                LeetCodeSubmission.frontend_question_id.in_(topic_problem_ids),
+            )
+            .order_by(LeetCodeSubmission.submitted_at.desc())
+            .limit(4)
+            .all()
+        ):
+            relevant_history.append(
+                {
+                    "problem_id": s.frontend_question_id,
+                    "title": s.title,
+                    "status": s.status_code,
+                    "language": s.lang,
+                    "submitted_at": s.submitted_at.isoformat() if s.submitted_at else None,
+                }
+            )
+
+    rec_type = "revision" if best_arm_id in due_revision_ids else "new"
+    recommendation_flow = [
+        {"step": "learning_state", "label": "Learning State", "value": f"{learner_tier} · {total_solved_eff} solved · {context_info['acc_20']:.0%} acc"},
+        {"step": "prerequisite_filter", "label": "Prerequisite Filter", "value": f"{len(candidate_arms)} ready candidates"},
+        {"step": "policy_scoring", "label": "Policy Scoring", "value": f"{strategy_used.upper()} (theta={round(float(best_bandit['expected_reward']), 3)})"},
+        {"step": "zpd_alignment", "label": "ZPD & Weakness", "value": f"{focus_topic} ({topic_skill_score:.0%}) · {best_ped['local_target_difficulty']}"},
+        {"step": "selected_problem", "label": "Selected Arm", "value": f"#{best_problem.frontend_question_id} ({rec_type})"},
+    ]
+
     return {
         "problem_id": int(best_problem.frontend_question_id),
         "title": str(best_problem.title),
@@ -484,6 +651,7 @@ def recommend_next_problem(
         "topics": topic_names,
         "arm_id": int(best_arm_id),
         "strategy": strategy_used,
+        "learner_tier": learner_tier,
         "target_difficulty": best_ped["local_target_difficulty"],
         "is_solved": False,
         "theta_reward": round(float(best_bandit["expected_reward"]), 4),
@@ -494,6 +662,15 @@ def recommend_next_problem(
         "candidate_pool_size": int(len(candidate_arms)),
         "consecutive_failures": int(consecutive_failures),
         "why_chosen": str(rationale),
+        "why_more_appropriate_than_alternatives": why_more_appropriate,
+        "expected_learning_outcome": expected_outcome,
+        "relevant_previous_attempts": relevant_history,
+        "recommendation_flow": recommendation_flow,
+        "recommendation_type": rec_type,
+        "prerequisites_met": best_ped["prerequisites_met"],
+        "missing_prerequisites": best_ped["missing_prerequisites"],
+        "readiness_score": best_ped["readiness_score"],
+        "targeted_weakness": focus_topic,
         "top_5_rankings": top_5_rankings,
         "user_context": context_info,
     }

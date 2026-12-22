@@ -52,9 +52,10 @@ class User(Base):
     username = Column(String(100), unique=True, nullable=False, index=True)
     password_hash = Column(String(255), nullable=False)
     is_email_verified = Column(Boolean, default=False)
+    tenant_id = Column(UUID(as_uuid=True), nullable=True, default=uuid.uuid4, index=True)
     leetcode_handle = Column(String(100), unique=True, nullable=True, index=True)
     preferred_language = Column(String(20), default="Java")
-    contest_rating = Column(Integer, default=1500)
+    contest_rating = Column(Integer, nullable=True, default=None)
     global_ranking = Column(Integer, nullable=True)
     user_avatar = Column(Text, nullable=True)
     easy_solved = Column(Integer, default=0)
@@ -124,6 +125,13 @@ class Problem(Base):
     title_slug = Column(String(255), nullable=False)
     difficulty = Column(SQLEnum(DifficultyLevel, values_callable=lambda obj: [e.value for e in obj]), nullable=False)
     expected_time_minutes = Column(Integer, default=30)
+    description_html = Column(Text, nullable=True)
+    description_text = Column(Text, nullable=True)
+    examples = Column(JSONB, nullable=True)
+    constraints = Column(JSONB, nullable=True)
+    starter_code = Column(JSONB, nullable=True)
+    sample_test_cases = Column(JSONB, nullable=True)
+    content_fetched_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
     topics = relationship("ProblemTopic", back_populates="problem", cascade="all, delete-orphan")
@@ -192,12 +200,35 @@ class BanditParam(Base):
     problem = relationship("Problem", back_populates="bandit_params")
 
 
+class UserBanditParam(Base):
+    __tablename__ = "user_bandit_params"
+
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True, index=True)
+    arm_id = Column(Integer, ForeignKey("problems.frontend_question_id", ondelete="CASCADE"), primary_key=True, index=True)
+    matrix_a = Column(JSONB, nullable=False)
+    vector_b = Column(JSONB, nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
+
+
+class LeetCodeAccountConnection(Base):
+    __tablename__ = "leetcode_account_connections"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, unique=True, index=True)
+    encrypted_session = Column(Text, nullable=False)
+    encrypted_csrf = Column(Text, nullable=True)
+    status = Column(String(32), default="CONNECTED", nullable=False)  # CONNECTED | EXPIRED | DISCONNECTED
+    last_validated_at = Column(DateTime(timezone=True), nullable=True)
+    updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
+
+
 class MockInterview(Base):
     __tablename__ = "mock_interviews"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     interview_type = Column(String(50), default="DSA")
+    role = Column(String(80), nullable=True, default="Software Engineer")
     difficulty = Column(SQLEnum(DifficultyLevel, values_callable=lambda obj: [e.value for e in obj]), default=DifficultyLevel.MEDIUM)
     target_topics = Column(JSONB, nullable=False)
     status = Column(SQLEnum(InterviewStatus, values_callable=lambda obj: [e.value for e in obj]), default=InterviewStatus.IN_PROGRESS)
@@ -208,6 +239,10 @@ class MockInterview(Base):
     code_quality_score = Column(Float, nullable=True)
     time_management_score = Column(Float, nullable=True)
     overall_performance_index = Column(Float, nullable=True)
+    submitted_code = Column(Text, nullable=True)
+    pseudocode = Column(Text, nullable=True)
+    test_results = Column(JSONB, nullable=True)
+    rubric_breakdown = Column(JSONB, nullable=True)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
     user = relationship("User", back_populates="interviews")
@@ -329,6 +364,9 @@ class CodeAnalysisFinding(Base):
     recurring_mistakes = Column(JSONB, nullable=False, default=list)
     optimization_suggestions = Column(JSONB, nullable=False, default=list)
     code_evidence = Column(JSONB, nullable=False, default=list)
+    analysis_engine = Column(String(32), nullable=True, default="static")
+    confidence_score = Column(Float, nullable=True, default=0.75)
+    testcase_evidence = Column(JSONB, nullable=True)
     summary = Column(Text, nullable=False)
     analyzed_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 

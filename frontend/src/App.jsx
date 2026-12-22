@@ -55,6 +55,7 @@ import SidebarLayout from './components/SidebarLayout';
 import { OverviewView, RecommendationsView } from './components/ViewsMain';
 import { CodeAnalysisView, RevisionCenterView, AiLabView } from './components/ViewsIntelligence';
 import { ProblemsView, AnalyticsView, RoadmapView } from './components/ViewsCatalogAndAnalytics';
+import { InterviewStudioView } from './components/ViewsInterview';
 
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:8000';
 const WS_BASE = API_BASE.replace(/^http/, 'ws');
@@ -135,10 +136,12 @@ export default function App() {
   const [pipelineBusy, setPipelineBusy] = useState(false);
   const [aiActionMsg, setAiActionMsg] = useState('');
   const [aiLabCookie, setAiLabCookie] = useState('');
+  const [lcConnection, setLcConnection] = useState({ connected: false, status: 'DISCONNECTED', last_validated_at: null });
 
   // AI Interview State & WebSocket
   const [interview, setInterview] = useState(null);
   const [interviewType, setInterviewType] = useState('DSA');
+  const [interviewRole, setInterviewRole] = useState('Software Engineer');
   const [interviewDiff, setInterviewDiff] = useState('Medium');
   const [interviewDuration, setInterviewDuration] = useState(45);
   const [interviewPhase, setInterviewPhase] = useState('PSEUDOCODE');
@@ -146,6 +149,9 @@ export default function App() {
   const [pseudocode, setPseudocode] = useState('// Outline your algorithm approach, data structures, and complexity here');
   const [code, setCode] = useState(DEFAULT_STARTER_CODE.Java);
   const [startingInterview, setStartingInterview] = useState(false);
+  const [interviewLeftTab, setInterviewLeftTab] = useState('problem');
+  const [runningInterviewCode, setRunningInterviewCode] = useState(false);
+  const [runOutput, setRunOutput] = useState(null);
 
   // Media Controls
   const [isVideoOn, setIsVideoOn] = useState(false);
@@ -209,13 +215,14 @@ export default function App() {
     }
     if (authStep === 'dashboard' && (activeSection === 'ailab' || activeSection === 'analysis' || activeSection === 'revisions' || activeSection === 'overview' || activeSection === 'analytics') && token) {
       fetchAiReport(token);
+      fetchLcConnection(token);
     }
   }, [activeSection, strategy]);
 
   // Poll AI Lab pipeline status every 2.5s while a background job is active
   useEffect(() => {
-    const jobStatus = aiReport?.ingestion_and_code?.latest_sync_job?.status;
-    const isRunning = pipelineBusy || jobStatus === 'running' || jobStatus === 'pending';
+    const jobStatus = (aiReport?.ingestion_and_code?.latest_sync_job?.status || '').toUpperCase();
+    const isRunning = pipelineBusy || jobStatus === 'RUNNING' || jobStatus === 'PENDING';
     if (authStep !== 'dashboard' || activeSection !== 'ailab' || !token || !isRunning) {
       return;
     }
@@ -403,6 +410,62 @@ export default function App() {
     }
   };
 
+  const fetchLcConnection = async (authToken = token) => {
+    try {
+      const res = await fetch(`${API_BASE}/leetcode/connection`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (res.ok) {
+        setLcConnection(await res.json());
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleSaveLcConnection = async () => {
+    const cookie = (aiLabCookie || lcSessionCookie || '').trim();
+    if (!cookie) {
+      setAiActionMsg('Paste your LEETCODE_SESSION cookie first to connect.');
+      return;
+    }
+    setAiLoading(true);
+    try {
+      const res = await fetch(`${API_BASE}/leetcode/connection`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ leetcode_session: cookie, validate_session: true }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setAiActionMsg(data.detail || 'Could not validate LeetCode session.');
+      } else {
+        setLcConnection(data);
+        setAiLabCookie('');
+        setAiActionMsg('LeetCode session validated & saved securely (encrypted). You can now run the pipeline with 1 click.');
+      }
+    } catch {
+      setAiActionMsg('Network error saving LeetCode connection.');
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  const handleDisconnectLc = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/leetcode/connection`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        setLcConnection(await res.json());
+        setAiActionMsg('Disconnected saved LeetCode session.');
+      }
+    } catch {
+      // ignore
+    }
+  };
+
   const fetchAiReport = async (authToken = token) => {
     try {
       const res = await fetch(`${API_BASE}/ai-dashboard/report`, {
@@ -411,8 +474,8 @@ export default function App() {
       if (res.ok) {
         const data = await res.json();
         setAiReport(data);
-        const jobStatus = data?.ingestion_and_code?.latest_sync_job?.status;
-        if (jobStatus && jobStatus !== 'running' && jobStatus !== 'pending') {
+        const jobStatus = (data?.ingestion_and_code?.latest_sync_job?.status || '').toUpperCase();
+        if (jobStatus && jobStatus !== 'RUNNING' && jobStatus !== 'PENDING') {
           setPipelineBusy(false);
         }
       }
@@ -424,8 +487,8 @@ export default function App() {
   const handleRunIngestion = async (e) => {
     if (e) e.preventDefault();
     const cookie = (aiLabCookie || lcSessionCookie || '').trim();
-    if (!cookie) {
-      setAiActionMsg('Please paste your LEETCODE_SESSION cookie first.');
+    if (!cookie && !lcConnection?.connected) {
+      setAiActionMsg('Connect your LeetCode session once (or paste LEETCODE_SESSION) to ingest full submission history.');
       return;
     }
     setPipelineBusy(true);
@@ -438,8 +501,8 @@ export default function App() {
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          leetcode_session: cookie,
-          resume_job_id: aiReport?.ingestion_and_code?.latest_sync_job?.id || null,
+          leetcode_session: cookie || null,
+          resume_job_id: aiReport?.ingestion_and_code?.latest_sync_job?.job_id || aiReport?.ingestion_and_code?.latest_sync_job?.id || null,
           max_pages: 500,
           background: true,
           auto_pipeline: true,
@@ -461,8 +524,8 @@ export default function App() {
 
   const handleFetchCode = async () => {
     const cookie = (aiLabCookie || lcSessionCookie || '').trim();
-    if (!cookie) {
-      setAiActionMsg('Please paste your LEETCODE_SESSION cookie to fetch source code.');
+    if (!cookie && !lcConnection?.connected) {
+      setAiActionMsg('Connect your LeetCode session once (or paste LEETCODE_SESSION) to fetch source code.');
       return;
     }
     setAiLoading(true);
@@ -475,7 +538,7 @@ export default function App() {
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          leetcode_session: cookie,
+          leetcode_session: cookie || null,
           batch_limit: 40,
           fetch_all: true,
         }),
@@ -484,7 +547,7 @@ export default function App() {
       if (!res.ok) {
         setAiActionMsg(data.detail || 'Code retrieval failed.');
       } else {
-        setAiActionMsg(`Code retrieval finished: ${data.retrieved_now ?? 0} retrieved, ${data.pending_remaining ?? 0} pending.`);
+        setAiActionMsg(`Code retrieval finished: ${data.succeeded ?? data.retrieved_now ?? 0} retrieved, ${data.failed ?? data.pending_remaining ?? 0} failed/pending.`);
         await fetchAiReport(token);
       }
     } catch (err) {
@@ -938,6 +1001,7 @@ export default function App() {
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({
           interview_type: interviewType,
+          role: interviewRole,
           difficulty: interviewDiff,
           duration_minutes: interviewDuration,
           target_topics: null,
@@ -946,10 +1010,13 @@ export default function App() {
       const data = await res.json();
       if (res.ok) {
         setInterview(data);
-        setInterviewPhase('PSEUDOCODE');
-        setPhaseTimeRemaining(600);
-        setPseudocode('// Outline your algorithm approach, data structures, and complexity here');
-        setCode(DEFAULT_STARTER_CODE[preferredLanguage] || DEFAULT_STARTER_CODE.Java);
+        setInterviewPhase('CODING');
+        setPhaseTimeRemaining((data.time_limit_minutes || interviewDuration || 45) * 60);
+        setRunOutput(null);
+        setInterviewLeftTab('problem');
+        setPseudocode('');
+        const probStarter = data.problems?.[0]?.starter_code?.[preferredLanguage];
+        setCode(probStarter || DEFAULT_STARTER_CODE[preferredLanguage] || DEFAULT_STARTER_CODE.Java);
         setChatMessages([
           {
             speaker: 'SYSTEM_AI',
@@ -969,7 +1036,7 @@ export default function App() {
     }
   };
 
-  const sendChatMessage = (hintType = null) => {
+  const sendChatMessage = async (hintType = null) => {
     if (!interview) return;
     const trimmed = userInput.trim();
     if (!trimmed && !hintType) return;
@@ -986,19 +1053,66 @@ export default function App() {
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       },
     ]);
+    setUserInput('');
 
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(
         JSON.stringify({
           message: trimmed,
           hint_requested: hintType || null,
+          code,
+          language: preferredLanguage,
         })
       );
     } else {
-      showToast('error', 'WebSocket disconnected. Reconnecting...');
-      connectInterviewWebSocket(interview.interview_id);
+      try {
+        const res = await fetch(`${API_BASE}/interviews/${interview.interview_id}/chat`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({
+            message: trimmed,
+            hint_requested: hintType || null,
+            code,
+            language: preferredLanguage,
+          }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          setChatMessages((prev) => [
+            ...prev,
+            {
+              speaker: 'SYSTEM_AI',
+              message_text: data.message_text,
+              timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+            },
+          ]);
+        }
+      } catch {
+        connectInterviewWebSocket(interview.interview_id);
+      }
     }
-    setUserInput('');
+  };
+
+  const handleRunInterviewCode = async (customInput = null) => {
+    if (!interview) return;
+    setRunningInterviewCode(true);
+    try {
+      const res = await fetch(`${API_BASE}/interviews/${interview.interview_id}/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          language: preferredLanguage,
+          code,
+          custom_input: customInput || null,
+        }),
+      });
+      const data = await res.json();
+      setRunOutput(data);
+    } catch (err) {
+      setRunOutput({ executed: false, stderr: 'Network error running code.' });
+    } finally {
+      setRunningInterviewCode(false);
+    }
   };
 
   const finishMockInterview = async () => {
@@ -1012,6 +1126,7 @@ export default function App() {
           interview_id: interview.interview_id,
           submitted_code: code,
           pseudocode,
+          language: preferredLanguage,
         }),
       });
       const report = await res.json();
@@ -1230,7 +1345,7 @@ export default function App() {
                     required
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
-                    placeholder={authStep === 'login' ? 'starbuggs or email@example.com' : 'you@example.com'}
+                    placeholder={authStep === 'login' ? 'username or email@example.com' : 'you@example.com'}
                     style={{ width: '100%', boxSizing: 'border-box', background: styles.inputBg, border: `1px solid ${styles.cardBorder}`, color: styles.textPrimary, padding: '0.75rem 1rem', borderRadius: '0.5rem', outline: 'none' }}
                   />
                 </div>
@@ -1346,7 +1461,7 @@ export default function App() {
                     required
                     value={leetcodeHandle}
                     onChange={(e) => setLeetcodeHandle(e.target.value)}
-                    placeholder="e.g. starbuggs"
+                    placeholder="e.g. leetcode_username"
                     style={{ width: '100%', boxSizing: 'border-box', background: styles.inputBg, border: `1px solid ${styles.cardBorder}`, color: styles.textPrimary, padding: '0.75rem', borderRadius: '0.5rem' }}
                   />
                 </div>
@@ -1472,245 +1587,58 @@ export default function App() {
                 />
               )}
 
-                {/* SECTION C: AI MOCK INTERVIEW WORKSTATION */}
-                {activeSection === 'interview' && (
-                  <motion.div
-                    key="interview"
-                    initial={{ opacity: 0, y: 10 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -10 }}
-                    style={{ display: 'flex', flexDirection: 'column', gap: '1rem', height: 'calc(100vh - 150px)' }}
-                  >
-                    <div style={{ padding: '0.85rem 1.25rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: styles.cardBg, border: `1px solid ${styles.cardBorder}`, borderRadius: '0.75rem', flexWrap: 'wrap', gap: '0.75rem' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', flexWrap: 'wrap' }}>
-                        <h3 style={{ fontSize: '1.05rem', margin: 0, display: 'flex', alignItems: 'center', gap: '0.5rem', color: styles.textPrimary }}>
-                          <MessageSquare color="#8b5cf6" size={20} /> AI Interview Studio
-                        </h3>
-
-                        {interview && (
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
-                            <span style={{ fontSize: '0.78rem', padding: '0.28rem 0.65rem', borderRadius: '0.5rem', background: interviewPhase === 'PSEUDOCODE' ? '#f59e0b' : '#3b82f6', color: '#fff', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
-                              <Clock size={13} />
-                              {interviewPhase === 'PSEUDOCODE' ? 'Phase 1: Pseudocode' : 'Phase 2: Live Coding'} — {formatTimer(phaseTimeRemaining)}
-                            </span>
-                            {activeProblem && (
-                              <span style={{ fontSize: '0.8rem', padding: '0.28rem 0.65rem', borderRadius: '0.5rem', background: styles.subCardBg, border: `1px solid ${styles.cardBorder}`, fontWeight: 600 }}>
-                                #{activeProblem.frontend_question_id} {activeProblem.title} ({activeProblem.difficulty})
-                              </span>
-                            )}
-                            {interviewPhase === 'PSEUDOCODE' && (
-                              <button
-                                onClick={() => {
-                                  setInterviewPhase('CODING');
-                                  setPhaseTimeRemaining(Math.max(600, ((interview.time_limit_minutes || 45) - 10) * 60));
-                                }}
-                                style={{ background: styles.subCardBg, border: `1px solid ${styles.cardBorder}`, color: styles.textPrimary, padding: '0.28rem 0.65rem', borderRadius: '0.5rem', fontSize: '0.78rem', cursor: 'pointer', fontWeight: 600 }}
-                              >
-                                Move to Coding IDE →
-                              </button>
-                            )}
-                          </div>
-                        )}
-                      </div>
-
-                      <div style={{ display: 'flex', gap: '0.6rem', alignItems: 'center', flexWrap: 'wrap' }}>
-                        {!interview && (
-                          <>
-                            <select value={interviewType} onChange={(e) => setInterviewType(e.target.value)} style={{ background: styles.inputBg, border: `1px solid ${styles.cardBorder}`, color: styles.textPrimary, padding: '0.4rem 0.65rem', borderRadius: '0.5rem', fontSize: '0.82rem' }}>
-                              <option value="DSA">DSA</option>
-                              <option value="Algorithms">Algorithms</option>
-                            </select>
-                            <select value={interviewDiff} onChange={(e) => setInterviewDiff(e.target.value)} style={{ background: styles.inputBg, border: `1px solid ${styles.cardBorder}`, color: styles.textPrimary, padding: '0.4rem 0.65rem', borderRadius: '0.5rem', fontSize: '0.82rem' }}>
-                              <option value="Easy">Easy</option>
-                              <option value="Medium">Medium</option>
-                              <option value="Hard">Hard</option>
-                            </select>
-                          </>
-                        )}
-                        <select
-                          value={preferredLanguage}
-                          onChange={(e) => {
-                            const nextLang = e.target.value;
-                            setPreferredLanguage(nextLang);
-                            if (!interview) setCode(DEFAULT_STARTER_CODE[nextLang] || DEFAULT_STARTER_CODE.Java);
-                          }}
-                          style={{ background: styles.inputBg, border: `1px solid ${styles.cardBorder}`, color: styles.textPrimary, padding: '0.4rem 0.7rem', borderRadius: '0.5rem', fontSize: '0.82rem' }}
-                        >
-                          <option value="Java">Java</option>
-                          <option value="Python">Python</option>
-                          <option value="C++">C++</option>
-                          <option value="JavaScript">JavaScript</option>
-                        </select>
-
-                        {!interview ? (
-                          <button
-                            onClick={startMockInterview}
-                            disabled={startingInterview}
-                            style={{ padding: '0.45rem 1rem', background: '#4f46e5', color: '#fff', border: 'none', fontWeight: 600, borderRadius: '0.5rem', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '0.4rem' }}
-                          >
-                            <Play size={14} /> {startingInterview ? 'Starting...' : 'Start AI Interview'}
-                          </button>
-                        ) : (
-                          <button
-                            style={{ background: '#ef4444', color: '#fff', border: 'none', padding: '0.45rem 1rem', fontWeight: 600, borderRadius: '0.5rem', cursor: 'pointer' }}
-                            onClick={finishMockInterview}
-                            disabled={interviewEvaluating}
-                          >
-                            {interviewEvaluating ? 'Evaluating...' : 'Submit & Finish'}
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    <div style={{ display: 'grid', gridTemplateColumns: '300px 1fr 390px', gap: '1rem', flex: 1, minHeight: 0 }}>
-                      {/* Left: Cam & Pseudocode */}
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem', minHeight: 0 }}>
-                        <div style={{ background: styles.cardBg, border: `1px solid ${styles.cardBorder}`, borderRadius: '0.75rem', overflow: 'hidden' }}>
-                          <div style={{ position: 'relative', width: '100%', height: '150px', background: '#000', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                            <video ref={videoRef} autoPlay playsInline muted style={{ width: '100%', height: '100%', objectFit: 'cover', display: isVideoOn ? 'block' : 'none' }} />
-                            {!isVideoOn && <VideoOff size={28} color="#64748b" />}
-                            <div style={{ position: 'absolute', bottom: '0.5rem', left: '0.5rem', right: '0.5rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                              <span style={{ fontSize: '0.72rem', background: 'rgba(0,0,0,0.65)', color: '#fff', padding: '0.2rem 0.5rem', borderRadius: '0.25rem' }}>
-                                {isVideoOn ? 'Camera Active' : 'Camera Off'}
-                              </span>
-                              <div style={{ display: 'flex', gap: '0.3rem' }}>
-                                <button onClick={() => setIsVideoOn(!isVideoOn)} style={{ background: isVideoOn ? 'rgba(16, 185, 129, 0.85)' : 'rgba(100, 116, 139, 0.85)', border: 'none', color: '#fff', padding: '0.3rem', borderRadius: '0.25rem', cursor: 'pointer' }}>
-                                  {isVideoOn ? <Video size={14} /> : <VideoOff size={14} />}
-                                </button>
-                                <button onClick={() => setIsMicOn(!isMicOn)} style={{ background: isMicOn ? 'rgba(16, 185, 129, 0.85)' : 'rgba(100, 116, 139, 0.85)', border: 'none', color: '#fff', padding: '0.3rem', borderRadius: '0.25rem', cursor: 'pointer' }}>
-                                  {isMicOn ? <Mic size={14} /> : <MicOff size={14} />}
-                                </button>
-                              </div>
-                            </div>
-                          </div>
-                          <div style={{ padding: '0.55rem 0.8rem', background: styles.subCardBg, display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.74rem', color: styles.textSecondary }}>
-                            <span style={{ width: 8, height: 8, borderRadius: '50%', background: isWsConnected ? '#10b981' : '#64748b' }} />
-                            {isWsConnected ? 'Socratic WebSocket Connected' : 'WebSocket Standby'}
-                          </div>
-                        </div>
-
-                        <div style={{ flex: 1, background: styles.cardBg, border: `1px solid ${styles.cardBorder}`, borderRadius: '0.75rem', display: 'flex', flexDirection: 'column', padding: '0.85rem', minHeight: 0 }}>
-                          <span style={{ fontSize: '0.83rem', fontWeight: 700, marginBottom: '0.45rem', color: styles.textPrimary, display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                            <FileText size={15} color="#f59e0b" /> Phase 1: Pseudocode
-                          </span>
-                          <textarea
-                            value={pseudocode}
-                            onChange={(e) => setPseudocode(e.target.value)}
-                            placeholder="Draft your algorithm logic here..."
-                            style={{ flex: 1, width: '100%', boxSizing: 'border-box', background: styles.inputBg, border: `1px solid ${styles.cardBorder}`, color: styles.textPrimary, borderRadius: '0.5rem', padding: '0.7rem', fontSize: '0.83rem', fontFamily: 'monospace', resize: 'none', outline: 'none' }}
-                          />
-                        </div>
-                      </div>
-
-                      {/* Middle: Monaco Code Editor */}
-                      <div style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden', background: styles.cardBg, border: `1px solid ${styles.cardBorder}`, borderRadius: '0.75rem' }}>
-                        <div style={{ background: styles.subCardBg, padding: '0.6rem 1rem', borderBottom: `1px solid ${styles.cardBorder}`, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                          <span style={{ fontSize: '0.84rem', color: styles.textSecondary, display: 'flex', alignItems: 'center', gap: '0.4rem', fontWeight: 600 }}>
-                            <Code size={16} color="#3b82f6" /> Code Editor ({preferredLanguage})
-                          </span>
-                          {activeProblem && (
-                            <a href={`https://leetcode.com/problems/${activeProblem.title_slug}/`} target="_blank" rel="noreferrer" style={{ fontSize: '0.78rem', color: '#818cf8', textDecoration: 'none' }}>
-                              Problem Prompt ↗
-                            </a>
-                          )}
-                        </div>
-                        <div style={{ flex: 1, position: 'relative' }}>
-                          <Editor
-                            height="100%"
-                            theme={isDark ? 'vs-dark' : 'light'}
-                            language={getMonacoLang(preferredLanguage)}
-                            value={code}
-                            onChange={(val) => setCode(val || '')}
-                            options={{
-                              fontSize: 14,
-                              minimap: { enabled: false },
-                              scrollBeyondLastLine: false,
-                              automaticLayout: true,
-                              tabSize: 4,
-                            }}
-                          />
-                        </div>
-                      </div>
-
-                      {/* Right: Socratic Dialogue Stream */}
-                      <div style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden', background: styles.cardBg, border: `1px solid ${styles.cardBorder}`, borderRadius: '0.75rem' }}>
-                        <div style={{ background: styles.subCardBg, padding: '0.55rem 0.9rem', borderBottom: `1px solid ${styles.cardBorder}`, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.4rem' }}>
-                          <span style={{ fontSize: '0.83rem', color: styles.textSecondary, display: 'flex', alignItems: 'center', gap: '0.35rem', fontWeight: 600 }}>
-                            <Sparkles size={15} color="#8b5cf6" /> Socratic Stream
-                          </span>
-                          {interview && (
-                            <div style={{ display: 'flex', gap: '0.35rem', alignItems: 'center' }}>
-                              <select
-                                value={selectedHintLevel}
-                                onChange={(e) => setSelectedHintLevel(e.target.value)}
-                                style={{ background: styles.inputBg, border: `1px solid ${styles.cardBorder}`, color: styles.textPrimary, fontSize: '0.72rem', padding: '0.2rem 0.35rem', borderRadius: '0.3rem' }}
-                              >
-                                <option value="CLARIFICATION">Clarify</option>
-                                <option value="SMALL_NUDGE">Nudge</option>
-                                <option value="APPROACH_OUTLINE">Outline</option>
-                              </select>
-                              <button
-                                onClick={() => sendChatMessage(selectedHintLevel)}
-                                style={{ background: 'rgba(139, 92, 246, 0.16)', border: '1px solid rgba(139, 92, 246, 0.4)', color: '#c084fc', padding: '0.2rem 0.55rem', borderRadius: '0.35rem', fontSize: '0.74rem', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '0.25rem', fontWeight: 600 }}
-                              >
-                                <HelpCircle size={12} /> Hint
-                              </button>
-                            </div>
-                          )}
-                        </div>
-
-                        <div style={{ flex: 1, padding: '1rem', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '0.75rem', background: styles.bg }}>
-                          {chatMessages.length === 0 ? (
-                            <div style={{ textAlign: 'center', color: styles.textSecondary, marginTop: '4rem', fontSize: '0.88rem' }}>
-                              Select difficulty and click <strong>Start AI Interview</strong> to begin a topic-targeted Socratic session.
-                            </div>
-                          ) : (
-                            chatMessages.map((msg, idx) => (
-                              <div
-                                key={idx}
-                                style={{
-                                  alignSelf: msg.speaker === 'SYSTEM_AI' ? 'flex-start' : 'flex-end',
-                                  maxWidth: '90%',
-                                  background: msg.speaker === 'SYSTEM_AI' ? styles.subCardBg : '#4f46e5',
-                                  color: msg.speaker === 'SYSTEM_AI' ? styles.textPrimary : '#ffffff',
-                                  borderRadius: '0.65rem',
-                                  padding: '0.7rem 0.95rem',
-                                  border: msg.speaker === 'SYSTEM_AI' ? `1px solid ${styles.cardBorder}` : 'none',
-                                }}
-                              >
-                                <div style={{ fontSize: '0.68rem', opacity: 0.75, marginBottom: '0.25rem', display: 'flex', justifyContent: 'space-between', gap: '1rem', fontWeight: 600 }}>
-                                  <span>{msg.speaker === 'SYSTEM_AI' ? 'AI Interviewer' : user?.username}</span>
-                                  <span>{msg.timestamp}</span>
-                                </div>
-                                <p style={{ margin: 0, fontSize: '0.86rem', lineHeight: '1.45', whiteSpace: 'pre-wrap' }}>{msg.message_text}</p>
-                              </div>
-                            ))
-                          )}
-                          <div ref={chatEndRef} />
-                        </div>
-
-                        <div style={{ padding: '0.7rem', background: styles.subCardBg, borderTop: `1px solid ${styles.cardBorder}`, display: 'flex', gap: '0.5rem' }}>
-                          <input
-                            type="text"
-                            disabled={!interview}
-                            value={userInput}
-                            onChange={(e) => setUserInput(e.target.value)}
-                            onKeyDown={(e) => e.key === 'Enter' && sendChatMessage(null)}
-                            placeholder={interview ? 'Explain approach, complexity, or edge cases...' : 'Start session to connect...'}
-                            style={{ flex: 1, background: styles.inputBg, border: `1px solid ${styles.cardBorder}`, color: styles.textPrimary, borderRadius: '0.5rem', padding: '0.55rem 0.75rem', fontSize: '0.84rem', outline: 'none' }}
-                          />
-                          <button
-                            disabled={!interview}
-                            onClick={() => sendChatMessage(null)}
-                            style={{ padding: '0.55rem 0.9rem', background: '#4f46e5', color: '#fff', border: 'none', borderRadius: '0.5rem', cursor: 'pointer' }}
-                          >
-                            <Send size={15} />
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  </motion.div>
-                )}
+              {activeSection === 'interview' && (
+                <InterviewStudioView
+                  theme={theme}
+                  user={user}
+                  interview={interview}
+                  interviewRole={interviewRole}
+                  onChangeRole={setInterviewRole}
+                  interviewType={interviewType}
+                  onChangeType={setInterviewType}
+                  interviewDiff={interviewDiff}
+                  onChangeDiff={setInterviewDiff}
+                  interviewDuration={interviewDuration}
+                  onChangeDuration={setInterviewDuration}
+                  preferredLanguage={preferredLanguage}
+                  onChangeLanguage={(nextLang) => {
+                    setPreferredLanguage(nextLang);
+                    const starter = activeProblem?.starter_code?.[nextLang] || DEFAULT_STARTER_CODE[nextLang] || DEFAULT_STARTER_CODE.Java;
+                    if (!interview || Object.values(DEFAULT_STARTER_CODE).includes(code) || Object.values(activeProblem?.starter_code || {}).includes(code)) {
+                      setCode(starter);
+                    }
+                  }}
+                  phaseTimeRemaining={phaseTimeRemaining}
+                  formatTimer={formatTimer}
+                  startingInterview={startingInterview}
+                  interviewEvaluating={interviewEvaluating}
+                  onStartInterview={startMockInterview}
+                  onFinishInterview={finishMockInterview}
+                  activeProblem={activeProblem}
+                  code={code}
+                  onChangeCode={setCode}
+                  pseudocode={pseudocode}
+                  onChangePseudocode={setPseudocode}
+                  getMonacoLang={getMonacoLang}
+                  runningInterviewCode={runningInterviewCode}
+                  onRunCode={handleRunInterviewCode}
+                  runOutput={runOutput}
+                  onClearRunOutput={() => setRunOutput(null)}
+                  isVideoOn={isVideoOn}
+                  onToggleVideo={() => setIsVideoOn(!isVideoOn)}
+                  isMicOn={isMicOn}
+                  onToggleMic={() => setIsMicOn(!isMicOn)}
+                  videoRef={videoRef}
+                  isWsConnected={isWsConnected}
+                  chatMessages={chatMessages}
+                  userInput={userInput}
+                  onChangeUserInput={setUserInput}
+                  selectedHintLevel={selectedHintLevel}
+                  onChangeHintLevel={setSelectedHintLevel}
+                  onSendChat={sendChatMessage}
+                  chatEndRef={chatEndRef}
+                />
+              )}
 
               {activeSection === 'analytics' && (
                 <AnalyticsView
@@ -1734,7 +1662,10 @@ export default function App() {
                   pipelineBusy={pipelineBusy}
                   aiActionMsg={aiActionMsg}
                   aiLabCookie={aiLabCookie}
+                  lcConnection={lcConnection}
                   onChangeCookie={setAiLabCookie}
+                  onSaveConnection={handleSaveLcConnection}
+                  onDisconnect={handleDisconnectLc}
                   onRunIngestion={handleRunIngestion}
                   onFetchCode={handleFetchCode}
                   onRunAnalysis={handleRunAnalysis}
@@ -1969,8 +1900,18 @@ export default function App() {
 
             <div style={{ background: styles.subCardBg, padding: '1.2rem', borderRadius: '0.75rem', border: `1px solid ${styles.cardBorder}`, marginBottom: '1.25rem' }}>
               <h4 style={{ fontSize: '0.95rem', margin: '0 0 0.45rem', color: styles.textPrimary, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                <Cpu size={17} color="#10b981" /> Evaluation Summary
+                <Cpu size={17} color="#10b981" /> Evaluation Summary &amp; Rubric
               </h4>
+              {evalReport.rubric_breakdown && (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '0.6rem', margin: '0.65rem 0 0.85rem' }}>
+                  {Object.entries(evalReport.rubric_breakdown).map(([dim, sc]) => (
+                    <div key={dim} style={{ background: styles.cardBg, border: `1px solid ${styles.cardBorder}`, padding: '0.55rem 0.75rem', borderRadius: '0.5rem' }}>
+                      <div style={{ fontSize: '0.7rem', color: styles.textSecondary, textTransform: 'uppercase', fontWeight: 700 }}>{dim.replace('_', ' ')}</div>
+                      <div style={{ fontSize: '1.1rem', fontWeight: 800, color: sc >= 0.7 ? '#10b981' : '#f59e0b' }}>{Math.round((sc || 0) * 100)}/100</div>
+                    </div>
+                  ))}
+                </div>
+              )}
               <p style={{ fontSize: '0.88rem', color: styles.textSecondary, margin: 0 }}>
                 {evalReport.evaluation_feedback} Elapsed: {evalReport.elapsed_minutes} min · Hints used: {evalReport.hints_used}.
               </p>

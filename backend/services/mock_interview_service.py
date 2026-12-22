@@ -23,6 +23,8 @@ from backend.db.models import (
     UserSolvedProblem,
 )
 from backend.services.attempt_service import record_problem_attempt
+from backend.services.code_runner_service import execute_interview_code
+from backend.services.problem_content_service import ensure_problem_content
 from backend.services.topic_utils import normalize_topic_name
 
 TOPIC_GUIDANCE: Dict[str, Dict[str, str]] = {
@@ -89,6 +91,7 @@ def create_mock_interview(
     time_limit_minutes: int = 45,
     difficulty: Optional[str] = "Medium",
     interview_type: Optional[str] = "DSA",
+    role: Optional[str] = "Software Engineer",
     session: Session = None,
 ) -> Dict[str, Any]:
     """
@@ -182,6 +185,7 @@ def create_mock_interview(
             .filter(ProblemTopic.frontend_question_id == p.frontend_question_id)
             .all()
         ]
+        content_meta = ensure_problem_content(p, session)
         selected_payload.append(
             {
                 "frontend_question_id": p.frontend_question_id,
@@ -190,6 +194,11 @@ def create_mock_interview(
                 "difficulty": p.difficulty.value if hasattr(p.difficulty, "value") else str(p.difficulty),
                 "expected_time_minutes": p.expected_time_minutes,
                 "topics": p_topics,
+                "description_text": content_meta["description_text"],
+                "examples": content_meta["examples"],
+                "constraints": content_meta["constraints"],
+                "starter_code": content_meta["starter_code"],
+                "sample_test_cases": content_meta["sample_test_cases"],
             }
         )
 
@@ -197,6 +206,7 @@ def create_mock_interview(
     mock = MockInterview(
         user_id=user_id,
         interview_type=interview_type or "DSA",
+        role=role or "Software Engineer",
         difficulty=diff_enum,
         target_topics={"topics": resolved_topics, "problems": selected_payload},
         status=InterviewStatus.IN_PROGRESS,
@@ -208,9 +218,9 @@ def create_mock_interview(
     display_name = user.username or user.leetcode_handle or "Candidate"
     topic_str = ", ".join(primary["topics"] or resolved_topics)
     greeting_text = (
-        f"Welcome {display_name} to your {interview_type or 'DSA'} Socratic Mock Interview!\n"
-        f"Target Challenge: #{primary['frontend_question_id']} {primary['title']} ({primary['difficulty']}) — Topics: {topic_str}.\n"
-        f"Phase 1: Before writing full code, outline your approach, key data structures, and expected time/space complexity."
+        f"Welcome {display_name} to your {role or 'Software Engineer'} {interview_type or 'DSA'} Mock Interview!\n"
+        f"Problem: #{primary['frontend_question_id']} {primary['title']} ({primary['difficulty']}) — Topics: {topic_str}.\n"
+        f"You can start coding directly in the editor, run sample tests anytime, or discuss your approach and time/space complexity here."
     )
     session.add(
         MockInterviewTranscript(
@@ -225,6 +235,7 @@ def create_mock_interview(
         "interview_id": str(mock.id),
         "user_id": str(user_id),
         "interview_type": mock.interview_type,
+        "role": mock.role,
         "difficulty": mock.difficulty.value,
         "status": mock.status.value,
         "time_limit_minutes": mock.time_limit_minutes,
@@ -232,6 +243,31 @@ def create_mock_interview(
         "problems": selected_payload,
         "initial_message": greeting_text,
     }
+
+
+def run_interview_code(
+    interview_id: uuid.UUID,
+    language: str,
+    code: str,
+    custom_input: Optional[str] = None,
+    session: Session = None,
+) -> Dict[str, Any]:
+    """Executes candidate code against the interview problem's sample test cases or custom input."""
+    if session is None:
+        raise ValueError("Database session is required.")
+    mock = session.query(MockInterview).filter_by(id=interview_id).first()
+    if not mock:
+        raise ValueError(f"Mock interview id={interview_id} not found.")
+
+    problems = (mock.target_topics or {}).get("problems", [])
+    primary = problems[0] if problems else {}
+    sample_cases = primary.get("sample_test_cases") or []
+    return execute_interview_code(
+        language=language,
+        code=code,
+        sample_test_cases=sample_cases,
+        custom_input=custom_input,
+    )
 
 
 def _pick_non_repeating(candidates: List[str], prior_ai_messages: List[str]) -> str:
@@ -245,11 +281,13 @@ def generate_socratic_response(
     interview_id: uuid.UUID,
     user_message: str,
     requested_hint: Optional[str] = None,
+    current_code: Optional[str] = None,
+    language: Optional[str] = None,
     session: Session = None,
 ) -> Dict[str, Any]:
     """
     Generates a contextual, non-repeating Socratic interviewer response grounded in
-    the actual interview problem, its topics, and the conversation transcript so far.
+    the actual interview problem, its topics, the candidate's live code, and the transcript.
     """
     if session is None:
         raise ValueError("Database session is required to process mock interview transcript.")
@@ -315,36 +353,68 @@ def generate_socratic_response(
             f"Pay special attention to: {guidance['edge_cases']}"
         )
     else:
-        lower_msg = (user_message or "").lower()
-        if any(kw in lower_msg for kw in ["o(", "complexity", "big o", "space", "time", "log"]):
-            candidates = [
-                f"Good complexity analysis for '{prob_title}'. Can you tighten the auxiliary space or explain the worst-case bound?",
-                f"Understood on the asymptotic bound. What input shape triggers your worst-case runtime in '{prob_title}'?",
-            ]
-        elif any(kw in lower_msg for kw in ["edge", "null", "empty", "duplicate", "overflow", "negative", "boundary"]):
-            candidates = [
-                f"Good catch on edge cases. {guidance['edge_cases']} Walk me through a quick dry run on a minimal tricky input.",
-                f"Solid boundary awareness. Once you handle that edge case in '{prob_title}', are you ready to translate your steps into code?",
-            ]
-        elif any(kw in lower_msg for kw in ["dp", "memo", "tabulation", "heap", "tree", "graph", "bfs", "dfs", "hash", "map", "pointer", "window", "stack", "binary search", "sort"]):
-            candidates = [
-                f"Nice intuition applying that technique to '{prob_title}'. What is the invariant you maintain on each step, and what is the resulting time/space complexity?",
-                f"That direction fits {primary_topic} well. Before coding '{prob_title}', how would you handle {guidance['edge_cases'].lower()}",
-            ]
-        elif any(kw in lower_msg for kw in ["class ", "def ", "public ", "function ", "for ", "while ", "return "]):
-            candidates = [
-                f"Your code structure for '{prob_title}' is taking shape. Trace through one non-trivial example line by line to verify there are no off-by-one bugs.",
-                f"Clean implementation sketch. Could any branch or loop in your '{prob_title}' code perform redundant work on large inputs?",
-            ]
+        # Try optional Gemini-powered code-aware interviewer when GEMINI_API_KEY is configured
+        llm_reply = None
+        gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+        if gemini_key:
+            try:
+                from google import genai
+                client = genai.Client(api_key=gemini_key)
+                code_ctx = (current_code or "").strip()[:1800]
+                prompt = (
+                    f"You are a concise, encouraging technical interviewer conducting a {mock.role or 'Software Engineer'} "
+                    f"coding interview on LeetCode problem '#{primary.get('frontend_question_id')} {prob_title}' ({primary.get('difficulty')}, topics: {', '.join(prob_topics)}).\n"
+                    f"Candidate language: {language or 'Python'}.\n"
+                    f"Candidate current code:\n```\n{code_ctx}\n```\n"
+                    f"Candidate said: {user_message}\n"
+                    f"Respond in 2-3 concise sentences: acknowledge their point/code, ask one sharp follow-up about edge cases, invariants, or complexity, and do not give away the full solution."
+                )
+                resp = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
+                if getattr(resp, "text", None):
+                    llm_reply = resp.text.strip()
+            except Exception:
+                llm_reply = None
+
+        if llm_reply:
+            response_text = llm_reply
         else:
-            stage_prompts = [
-                f"For '{prob_title}' ({primary_topic}), start by stating a brute-force baseline and then explain what bottleneck you want to optimize.",
-                f"How does {primary_topic} help reduce the search space or repeated computation in '{prob_title}'?",
-                f"What will your time and space complexity be for '{prob_title}', and what edge cases could break a naive pass?",
-                f"Walk me through a concrete dry run of your algorithm on a small test case for '{prob_title}'.",
-            ]
-            candidates = [stage_prompts[min(user_turn_count, len(stage_prompts) - 1)], *stage_prompts]
-        response_text = _pick_non_repeating(candidates, prior_ai_messages)
+            lower_msg = (user_message or "").lower()
+            code_len = len((current_code or "").strip())
+            if any(kw in lower_msg for kw in ["o(", "complexity", "big o", "space", "time", "log"]):
+                candidates = [
+                    f"Good complexity analysis for '{prob_title}'. Can you tighten the auxiliary space or explain the worst-case bound?",
+                    f"Understood on the asymptotic bound. What input shape triggers your worst-case runtime in '{prob_title}'?",
+                ]
+            elif any(kw in lower_msg for kw in ["edge", "null", "empty", "duplicate", "overflow", "negative", "boundary"]):
+                candidates = [
+                    f"Good catch on edge cases. {guidance['edge_cases']} Walk me through a quick dry run on a minimal tricky input.",
+                    f"Solid boundary awareness. Once you handle that edge case in '{prob_title}', test it against sample cases in the runner.",
+                ]
+            elif any(kw in lower_msg for kw in ["dp", "memo", "tabulation", "heap", "tree", "graph", "bfs", "dfs", "hash", "map", "pointer", "window", "stack", "binary search", "sort"]):
+                candidates = [
+                    f"Nice intuition applying that technique to '{prob_title}'. What is the invariant you maintain on each step, and what is the resulting time/space complexity?",
+                    f"That direction fits {primary_topic} well. How does your {language or 'code'} implementation handle {guidance['edge_cases'].lower()}",
+                ]
+            elif code_len > 80 and any(kw in lower_msg for kw in ["check", "review", "code", "done", "ready", "bug", "error", "look"]):
+                code_eval_live = _analyze_code_quality(current_code or "", "", prob_topics)
+                candidates = [
+                    f"I reviewed your {language or 'current'} code (est. {code_eval_live['time_complexity']} time, {code_eval_live['space_complexity']} space). {code_eval_live['feedback']} Have you clicked Run Tests yet?",
+                    f"Your {language or 'solution'} looks structured (~{code_eval_live['time_complexity']}). Trace one edge case line-by-line to be sure there are no off-by-one issues.",
+                ]
+            elif any(kw in lower_msg for kw in ["class ", "def ", "public ", "function ", "for ", "while ", "return "]):
+                candidates = [
+                    f"Your code structure for '{prob_title}' is taking shape. Trace through one non-trivial example line by line to verify there are no off-by-one bugs.",
+                    f"Clean implementation sketch. Could any branch or loop in your '{prob_title}' code perform redundant work on large inputs?",
+                ]
+            else:
+                stage_prompts = [
+                    f"For '{prob_title}' ({primary_topic}), start by stating a brute-force baseline and then explain what bottleneck you want to optimize.",
+                    f"How does {primary_topic} help reduce the search space or repeated computation in '{prob_title}'?",
+                    f"What will your time and space complexity be for '{prob_title}', and what edge cases could break a naive pass?",
+                    f"Walk me through a concrete dry run of your algorithm on a small test case for '{prob_title}'.",
+                ]
+                candidates = [stage_prompts[min(user_turn_count, len(stage_prompts) - 1)], *stage_prompts]
+            response_text = _pick_non_repeating(candidates, prior_ai_messages)
 
     session.add(
         MockInterviewTranscript(
@@ -456,6 +526,7 @@ def complete_mock_interview(
     interview_id: uuid.UUID,
     submitted_code: Optional[str] = None,
     pseudocode: Optional[str] = None,
+    language: Optional[str] = "Python",
     session: Session = None,
 ) -> Dict[str, Any]:
     """
@@ -499,12 +570,24 @@ def complete_mock_interview(
             max(0.25, 0.30 + min(0.30, avg_words_per_turn * 0.015) + min(0.28, technical_mentions * 0.12) + pseudo_bonus - (hints_count * 0.06)),
         )
 
-    # 2. Structural Code Quality Score
+    # 2. Structural Code Quality & Live Test Execution
     problems = (mock.target_topics or {}).get("problems", [])
     primary_problem = problems[0] if problems else {}
     prob_topics = primary_problem.get("topics") or (mock.target_topics or {}).get("topics", [])
     code_eval = _analyze_code_quality(submitted_code or "", pseudocode or "", prob_topics)
     code_score = code_eval["code_score"]
+
+    sample_cases = primary_problem.get("sample_test_cases") or []
+    exec_result = execute_interview_code(
+        language=language or "Python",
+        code=submitted_code or "",
+        sample_test_cases=sample_cases,
+    )
+    if exec_result.get("supported") and exec_result.get("results"):
+        ran_ok = sum(1 for r in exec_result["results"] if r.get("status") == "RAN")
+        total_cases = len(exec_result["results"])
+        if total_cases > 0 and ran_ok == 0:
+            code_score = min(code_score, 0.40)
 
     # 3. Time Management Score
     now = datetime.now(timezone.utc)
@@ -519,8 +602,16 @@ def complete_mock_interview(
     else:
         time_score = max(0.35, 1.0 - (elapsed_minutes / (target_time * 1.5)))
 
-    # 4. Composite Performance Index
+    # 4. Composite Performance Index & 4-Dimension Scorecard
     overall_idx = round((0.35 * comm_score) + (0.45 * code_score) + (0.20 * time_score), 3)
+    problem_solving_score = round(min(0.98, max(0.25, 0.55 * code_score + 0.45 * comm_score)), 2)
+    lang_proficiency = round(min(0.98, max(0.25, code_score if exec_result.get("executed") else code_score * 0.9)), 2)
+    rubric = {
+        "code_quality": round(code_score, 2),
+        "problem_solving": problem_solving_score,
+        "language_proficiency": lang_proficiency,
+        "technical_communication": round(comm_score, 2),
+    }
 
     mock.status = InterviewStatus.COMPLETED
     mock.completed_at = now
@@ -528,6 +619,10 @@ def complete_mock_interview(
     mock.code_quality_score = round(code_score, 2)
     mock.time_management_score = round(time_score, 2)
     mock.overall_performance_index = overall_idx
+    mock.submitted_code = submitted_code
+    mock.pseudocode = pseudocode
+    mock.test_results = exec_result
+    mock.rubric_breakdown = rubric
 
     # Feed real performance back into LinUCB & Attempt log
     if problems and primary_problem.get("frontend_question_id"):
@@ -556,6 +651,8 @@ def complete_mock_interview(
         "space_complexity": code_eval["space_complexity"],
         "complexity_graph_data": code_eval["complexity_graph_data"],
         "evaluation_feedback": code_eval["feedback"],
+        "test_results": exec_result,
+        "rubric_breakdown": rubric,
         "hints_used": hints_count,
         "elapsed_minutes": round(elapsed_minutes, 1),
         "completed_at": mock.completed_at.isoformat(),

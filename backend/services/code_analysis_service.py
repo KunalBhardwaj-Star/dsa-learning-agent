@@ -319,12 +319,34 @@ def run_pending_code_analysis(
             if existing:
                 for k, v in result.items():
                     setattr(existing, k, v)
+                existing.analysis_engine = "static"
+                existing.confidence_score = 0.82 if (sub.lang or "").lower().startswith("python") else 0.70
+                existing.testcase_evidence = (
+                    {
+                        "total_correct": code_rec.total_correct,
+                        "total_testcases": code_rec.total_testcases,
+                        "last_testcase": code_rec.last_testcase,
+                    }
+                    if code_rec and code_rec.total_testcases is not None
+                    else {"status": "unavailable"}
+                )
                 existing.analyzed_at = now
             else:
                 session.add(
                     CodeAnalysisFinding(
                         submission_id=sub.id,
                         user_id=user.id,
+                        analysis_engine="static",
+                        confidence_score=0.82 if (sub.lang or "").lower().startswith("python") else 0.70,
+                        testcase_evidence=(
+                            {
+                                "total_correct": code_rec.total_correct,
+                                "total_testcases": code_rec.total_testcases,
+                                "last_testcase": code_rec.last_testcase,
+                            }
+                            if code_rec and code_rec.total_testcases is not None
+                            else {"status": "unavailable"}
+                        ),
                         analyzed_at=now,
                         **result,
                     )
@@ -400,6 +422,9 @@ def get_code_analysis_summary(user: User, session: Session) -> Dict[str, Any]:
                 "recurring_mistakes": f.recurring_mistakes,
                 "optimization_suggestions": f.optimization_suggestions,
                 "code_evidence": getattr(f, "code_evidence", []) or [],
+                "analysis_engine": getattr(f, "analysis_engine", "static") or "static",
+                "confidence_score": getattr(f, "confidence_score", 0.75),
+                "testcase_evidence": getattr(f, "testcase_evidence", None) or {"status": "unavailable"},
                 "summary": f.summary,
                 "analyzed_at": f.analyzed_at.isoformat() if f.analyzed_at else None,
             }

@@ -1,0 +1,17 @@
+venv/
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.db
+*.sqlite
+*.log
+error.txt
+*.pdf
+*.png
+backups/
+scratch/
+frontend/node_modules/
+frontend/dist/
+.git/
+.env

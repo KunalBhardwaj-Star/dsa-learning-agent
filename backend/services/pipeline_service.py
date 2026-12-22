@@ -129,7 +129,19 @@ def trigger_full_pipeline_background(
     resume_job_id: Optional[str] = None,
     max_pages: int = 500,
 ) -> str:
-    """Spawns the automated 4-stage pipeline in a daemon background thread and returns immediately."""
+    """Spawns the automated 4-stage pipeline in a daemon background thread if not already running for this user."""
+    db = SessionLocal()
+    try:
+        active = (
+            db.query(SyncJob)
+            .filter_by(user_id=user_id, job_type="AUTO_PIPELINE", status="RUNNING")
+            .first()
+        )
+        if active:
+            return f"already_running:{active.id}"
+    finally:
+        db.close()
+
     t = threading.Thread(
         target=run_full_pipeline_sync,
         args=(user_id, leetcode_session, csrf_token, resume_job_id, max_pages),

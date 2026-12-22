@@ -344,21 +344,21 @@ export function OverviewView({
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '0.75rem' }}>
               <div className="saas-subcard" style={{ padding: '0.85rem' }}>
                 <div style={{ fontSize: '0.72rem', color: tokens.textSecondary }}>Ingested Submissions</div>
-                <div style={{ fontSize: '1.35rem', fontWeight: 800, color: tokens.textPrimary }}>{ing.total_submissions ?? ing.total_submissions_stored ?? 0}</div>
+                <div style={{ fontSize: '1.35rem', fontWeight: 800, color: tokens.textPrimary }}>{ing.total_submissions_stored ?? ing.total_submissions ?? 0}</div>
               </div>
               <div className="saas-subcard" style={{ padding: '0.85rem' }}>
                 <div style={{ fontSize: '0.72rem', color: tokens.textSecondary }}>Code Retrieved</div>
-                <div style={{ fontSize: '1.35rem', fontWeight: 800, color: tokens.accentCyan }}>{ing.code_retrieval?.retrieved ?? 0}</div>
+                <div style={{ fontSize: '1.35rem', fontWeight: 800, color: tokens.accentCyan }}>{ing.code_retrieval?.success ?? ing.code_retrieval?.retrieved ?? 0}</div>
               </div>
               <div className="saas-subcard" style={{ padding: '0.85rem' }}>
                 <div style={{ fontSize: '0.72rem', color: tokens.textSecondary }}>AI Analyzed</div>
                 <div style={{ fontSize: '1.35rem', fontWeight: 800, color: tokens.accentPurple }}>
-                  {ing.code_analysis?.analyzed_submissions ?? 0} ({ing.code_analysis?.coverage_pct ?? 0}%)
+                  {ing.analysis?.done ?? ing.code_analysis?.analyzed_submissions ?? 0} ({ing.analysis?.coverage_percentage ?? ing.code_analysis?.coverage_pct ?? 0}%)
                 </div>
               </div>
               <div className="saas-subcard" style={{ padding: '0.85rem' }}>
                 <div style={{ fontSize: '0.72rem', color: tokens.textSecondary }}>Latest Sync Job</div>
-                <div style={{ fontSize: '1.05rem', fontWeight: 800, color: ing.latest_sync_job?.status === 'completed' ? tokens.accentEmerald : tokens.accentAmber, textTransform: 'uppercase', marginTop: '0.25rem' }}>
+                <div style={{ fontSize: '1.05rem', fontWeight: 800, color: (ing.latest_sync_job?.status || '').toUpperCase() === 'COMPLETED' ? tokens.accentEmerald : tokens.accentAmber, textTransform: 'uppercase', marginTop: '0.25rem' }}>
                   {ing.latest_sync_job?.status || 'idle'}
                 </div>
               </div>
@@ -390,15 +390,28 @@ export function RecommendationsView({
   const tokens = getThemeTokens(theme);
   const ctx = recommendation?.user_context || {};
 
-  const flowNodes = recommendation
-    ? [
-        { step: '1. Learning State', val: `${ctx.inefficient_findings_count ?? 0} inefficient`, accent: '#6366f1' },
-        { step: '2. Candidate Pool', val: `${recommendation.candidate_pool_size ?? 0} unsolved`, accent: '#06b6d4' },
-        { step: '3. Policy Scoring', val: (recommendation.strategy || strategy).toUpperCase(), accent: '#8b5cf6' },
-        { step: '4. Selected Arm', val: `#${recommendation.problem_id} (${recommendation.difficulty})`, accent: '#10b981' },
-        { step: '5. RL Feedback', val: 'Reward → Update', accent: '#f59e0b' },
-      ]
-    : [];
+  const flowNodes = recommendation?.recommendation_flow?.length
+    ? recommendation.recommendation_flow.map((n, i) => {
+        const colors = ['#6366f1', '#06b6d4', '#8b5cf6', '#f59e0b', '#10b981'];
+        return { step: `${i + 1}. ${n.label}`, val: n.value, accent: colors[i % colors.length] };
+      })
+    : recommendation
+      ? [
+          { step: '1. Learning State', val: `${ctx.inefficient_findings_count ?? 0} inefficient`, accent: '#6366f1' },
+          { step: '2. Candidate Pool', val: `${recommendation.candidate_pool_size ?? 0} unsolved`, accent: '#06b6d4' },
+          { step: '3. Policy Scoring', val: (recommendation.strategy || strategy).toUpperCase(), accent: '#8b5cf6' },
+          { step: '4. Selected Arm', val: `#${recommendation.problem_id} (${recommendation.difficulty})`, accent: '#10b981' },
+          { step: '5. RL Feedback', val: 'Reward → Update', accent: '#f59e0b' },
+        ]
+      : [];
+
+  const maxScoreRef = Math.max(
+    0.5,
+    Math.abs(recommendation?.theta_reward || 0),
+    Math.abs(recommendation?.exploration_bonus || 0),
+    Math.abs(recommendation?.pedagogical_bonus || 0),
+    Math.abs(recommendation?.ucb_score || 0),
+  );
 
   return (
     <motion.div
@@ -482,8 +495,23 @@ export function RecommendationsView({
 
             {/* Selected Problem Card */}
             <div className="saas-subcard" style={{ padding: '1.35rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '1rem', flexWrap: 'wrap' }}>
-              <div>
-                <h3 style={{ margin: 0, fontSize: '1.3rem', fontWeight: 800, color: tokens.textPrimary }}>
+              <div style={{ flex: '1 1 320px' }}>
+                <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', marginBottom: '0.45rem' }}>
+                  {recommendation.learner_tier && (
+                    <span className="font-mono" style={{ fontSize: '0.68rem', fontWeight: 700, padding: '0.16rem 0.55rem', borderRadius: '999px', background: 'rgba(6, 182, 212, 0.14)', color: tokens.accentCyan, border: '1px solid rgba(6, 182, 212, 0.35)' }}>
+                      {recommendation.learner_tier}
+                    </span>
+                  )}
+                  <span className="font-mono" style={{ fontSize: '0.68rem', fontWeight: 700, padding: '0.16rem 0.55rem', borderRadius: '999px', background: recommendation.recommendation_type === 'revision' ? 'rgba(245, 158, 11, 0.16)' : 'rgba(16, 185, 129, 0.14)', color: recommendation.recommendation_type === 'revision' ? '#f59e0b' : '#10b981', textTransform: 'uppercase' }}>
+                    {recommendation.recommendation_type === 'revision' ? 'Spaced Revision' : 'New Problem'}
+                  </span>
+                  {recommendation.readiness_score != null && (
+                    <span className="font-mono" style={{ fontSize: '0.68rem', fontWeight: 700, padding: '0.16rem 0.55rem', borderRadius: '999px', background: 'rgba(99, 102, 241, 0.14)', color: tokens.accent }}>
+                      Readiness: {Math.round(recommendation.readiness_score * 100)}%
+                    </span>
+                  )}
+                </div>
+                <h3 style={{ margin: 0, fontSize: '1.35rem', fontWeight: 800, color: tokens.textPrimary }}>
                   #{recommendation.problem_id}. {recommendation.title}
                 </h3>
                 <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', marginTop: '0.6rem', alignItems: 'center' }}>
@@ -502,9 +530,11 @@ export function RecommendationsView({
                       {t}
                     </span>
                   ))}
-                  <span style={{ fontSize: '0.76rem', color: tokens.textSecondary, display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
-                    <Clock size={12} /> Est. {recommendation.expected_time_minutes || 25} min
-                  </span>
+                  {recommendation.expected_time_minutes != null && (
+                    <span style={{ fontSize: '0.76rem', color: tokens.textSecondary, display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
+                      <Clock size={12} /> Est. {recommendation.expected_time_minutes} min
+                    </span>
+                  )}
                 </div>
               </div>
               <span
@@ -522,29 +552,75 @@ export function RecommendationsView({
               </span>
             </div>
 
-            {/* Rationale Callout */}
-            <div
-              style={{
-                background: 'rgba(99, 102, 241, 0.09)',
-                border: '1px solid rgba(99, 102, 241, 0.28)',
-                borderLeft: '4px solid #6366f1',
-                padding: '1rem 1.2rem',
-                borderRadius: '0.75rem',
-                marginTop: '1rem',
-              }}
-            >
-              <strong style={{ color: tokens.accent, display: 'block', marginBottom: '0.25rem', fontSize: '0.85rem' }}>
-                Selection Rationale ({recommendation.strategy?.toUpperCase()})
-              </strong>
-              <p style={{ margin: 0, fontSize: '0.9rem', color: tokens.textPrimary, lineHeight: 1.55 }}>{recommendation.why_chosen}</p>
+            {/* Rationale & Comparative Advantage Callout */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '0.9rem', marginTop: '1rem' }}>
+              <div
+                style={{
+                  background: 'rgba(99, 102, 241, 0.09)',
+                  border: '1px solid rgba(99, 102, 241, 0.28)',
+                  borderLeft: '4px solid #6366f1',
+                  padding: '1rem 1.15rem',
+                  borderRadius: '0.75rem',
+                }}
+              >
+                <strong style={{ color: tokens.accent, display: 'block', marginBottom: '0.25rem', fontSize: '0.84rem' }}>
+                  Selection Rationale ({recommendation.strategy?.toUpperCase()})
+                </strong>
+                <p style={{ margin: 0, fontSize: '0.88rem', color: tokens.textPrimary, lineHeight: 1.5 }}>{recommendation.why_chosen}</p>
+                {recommendation.expected_learning_outcome && (
+                  <div style={{ marginTop: '0.5rem', fontSize: '0.79rem', color: tokens.textSecondary }}>
+                    <strong style={{ color: tokens.accentEmerald }}>Expected Outcome:</strong> {recommendation.expected_learning_outcome}
+                  </div>
+                )}
+              </div>
+
+              {(recommendation.why_more_appropriate_than_alternatives || (recommendation.relevant_previous_attempts || []).length > 0) && (
+                <div className="saas-subcard" style={{ padding: '1rem 1.15rem', display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                  {recommendation.why_more_appropriate_than_alternatives && (
+                    <div>
+                      <strong style={{ color: tokens.accentPurple, display: 'block', marginBottom: '0.2rem', fontSize: '0.82rem' }}>
+                        Why #1 Over Alternatives
+                      </strong>
+                      <p style={{ margin: 0, fontSize: '0.83rem', color: tokens.textSecondary, lineHeight: 1.45 }}>
+                        {recommendation.why_more_appropriate_than_alternatives}
+                      </p>
+                    </div>
+                  )}
+                  {(recommendation.relevant_previous_attempts || []).length > 0 && (
+                    <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: '0.45rem' }}>
+                      <div style={{ fontSize: '0.72rem', fontWeight: 700, color: tokens.textMuted, marginBottom: '0.3rem' }}>
+                        RECENT {recommendation.targeted_weakness?.toUpperCase()} HISTORY
+                      </div>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem' }}>
+                        {recommendation.relevant_previous_attempts.map((a, idx) => (
+                          <span key={idx} className="font-mono" style={{ fontSize: '0.71rem', padding: '0.15rem 0.45rem', borderRadius: '0.35rem', background: 'var(--bg-card)', border: '1px solid var(--border-subtle)', color: a.status === 'AC' ? '#10b981' : '#f59e0b' }}>
+                            #{a.problem_id} {a.status}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
-            {/* 4 Bandit Score Breakdown Tiles */}
+            {/* 4 Bandit Score Breakdown Tiles with Visual Progress Bars */}
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: '0.9rem', margin: '1.2rem 0' }}>
-              <MetricTile label="Theta Reward" value={recommendation.theta_reward} sub="Expected exploitation" accent="#3b82f6" />
-              <MetricTile label="Exploration Bonus" value={recommendation.exploration_bonus} sub="Uncertainty UCB" accent="#8b5cf6" />
-              <MetricTile label="ZPD Weakness Fit" value={recommendation.pedagogical_bonus ?? 0} sub="Pedagogical alignment" accent="#f59e0b" />
-              <MetricTile label="Combined Score" value={recommendation.ucb_score} sub="Final arm rank" accent="#10b981" />
+              {[
+                { label: 'Theta Reward', val: recommendation.theta_reward, sub: 'Expected exploitation', color: '#3b82f6' },
+                { label: 'Exploration Bonus', val: recommendation.exploration_bonus, sub: 'Uncertainty UCB', color: '#8b5cf6' },
+                { label: 'ZPD Weakness Fit', val: recommendation.pedagogical_bonus ?? 0, sub: 'Pedagogical alignment', color: '#f59e0b' },
+                { label: 'Combined Score', val: recommendation.ucb_score, sub: 'Final arm rank', color: '#10b981' },
+              ].map((m) => (
+                <div key={m.label} className="saas-card" style={{ padding: '1rem 1.1rem' }}>
+                  <div style={{ fontSize: '0.71rem', fontWeight: 700, color: tokens.textSecondary, textTransform: 'uppercase' }}>{m.label}</div>
+                  <div className="font-mono" style={{ fontSize: '1.45rem', fontWeight: 800, color: m.color, margin: '0.2rem 0' }}>{m.val}</div>
+                  <div style={{ width: '100%', height: '4px', borderRadius: '999px', background: tokens.gridStroke, overflow: 'hidden', marginBottom: '0.3rem' }}>
+                    <div style={{ width: `${Math.min(100, Math.max(4, Math.round((Math.abs(m.val || 0) / maxScoreRef) * 100)))}%`, height: '100%', background: m.color }} />
+                  </div>
+                  <div style={{ fontSize: '0.72rem', color: tokens.textMuted }}>{m.sub}</div>
+                </div>
+              ))}
             </div>
 
             {/* Top 5 Ranked Candidates */}

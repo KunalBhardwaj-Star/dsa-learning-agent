@@ -53,6 +53,12 @@ from backend.services.recommendation_service import (
     evaluate_bandit_policies,
 )
 from backend.services.attempt_service import record_problem_attempt
+from backend.services.leetcode_account_service import (
+    disconnect_leetcode_account,
+    get_leetcode_connection_status,
+    get_saved_leetcode_credentials,
+    save_leetcode_connection,
+)
 from backend.services.leetcode_sync import (
     sync_leetcode_activity,
     sync_leetcode_catalog,
@@ -80,6 +86,7 @@ from backend.services.mock_interview_service import (
     create_mock_interview,
     generate_socratic_response,
     complete_mock_interview,
+    run_interview_code,
 )
 from backend.services.roadmap_service import generate_personalized_roadmap
 from backend.services.scheduler import start_scheduler, stop_scheduler
@@ -175,9 +182,23 @@ class RecommendationFeedbackRequest(BaseModel):
 
 class StartInterviewRequest(BaseModel):
     interview_type: Optional[str] = "DSA"
+    role: Optional[str] = "Software Engineer"
     difficulty: Optional[str] = "Medium"
     duration_minutes: Optional[int] = 45
     target_topics: Optional[List[str]] = None
+
+
+class RunInterviewCodeRequest(BaseModel):
+    language: str = "Python"
+    code: str
+    custom_input: Optional[str] = None
+
+
+class InterviewChatRequest(BaseModel):
+    message: Optional[str] = ""
+    hint_requested: Optional[str] = None
+    code: Optional[str] = None
+    language: Optional[str] = None
 
 
 class ImportSolvedRequest(BaseModel):
@@ -185,8 +206,14 @@ class ImportSolvedRequest(BaseModel):
 
 
 class FullSessionSyncRequest(BaseModel):
+    leetcode_session: Optional[str] = None
+    csrf_token: Optional[str] = None
+
+
+class LeetCodeConnectionRequest(BaseModel):
     leetcode_session: str
     csrf_token: Optional[str] = None
+    validate_session: Optional[bool] = True
 
 
 class SubmissionIngestRequest(BaseModel):
@@ -199,7 +226,7 @@ class SubmissionIngestRequest(BaseModel):
 
 
 class CodeRetrievalRequest(BaseModel):
-    leetcode_session: str
+    leetcode_session: Optional[str] = None
     csrf_token: Optional[str] = None
     batch_limit: Optional[int] = 40
     include_failed: Optional[bool] = True
@@ -299,11 +326,22 @@ def _compute_solved_stats(target_user: User, db: Session) -> Dict[str, Any]:
         for r in usp_rows
         if r.source in ("LEETCODE_SESSION_SYNC", "LEETCODE_SYNC", "MANUAL_IMPORT")
     }
+    lc_ac_qids = {
+        int(qid)
+        for (qid,) in db.query(LeetCodeSubmission.frontend_question_id)
+        .filter(
+            LeetCodeSubmission.user_id == target_user.id,
+            LeetCodeSubmission.status_code == "AC",
+            LeetCodeSubmission.frontend_question_id.isnot(None),
+        )
+        .all()
+    }
+    leetcode_qids.update(lc_ac_qids)
     att_qids = {
         int(qid)
         for (qid,) in db.query(Attempt.frontend_question_id).filter_by(user_id=target_user.id, success=True).all()
     }
-    solved_qids = usp_qids | att_qids
+    solved_qids = usp_qids | lc_ac_qids | att_qids
     platform_only_qids = solved_qids - leetcode_qids
 
     if solved_qids:
@@ -421,6 +459,7 @@ def get_current_user_profile(user: User = Depends(get_current_user), db: Session
 
     return {
         "user_id": str(user.id),
+        "tenant_id": str(user.tenant_id) if getattr(user, "tenant_id", None) else str(user.id),
         "email": user.email,
         "username": user.username,
         "is_email_verified": user.is_email_verified,
@@ -434,7 +473,7 @@ def get_current_user_profile(user: User = Depends(get_current_user), db: Session
         "hard_solved": solved_stats["hard_solved"],
         "platform_solved_count": solved_stats["platform_solved_count"],
         "platform_only_solved_count": solved_stats["platform_only_solved_count"],
-        "contest_rating": user.contest_rating or 1500,
+        "contest_rating": user.contest_rating,
         "current_streak": getattr(user, "current_streak", 0) or 0,
         "total_active_days": getattr(user, "total_active_days", 0) or 0,
         "last_synced_at": last_synced.isoformat() if last_synced else None,
@@ -495,13 +534,23 @@ def list_problems(
 ):
     usp_rows = db.query(UserSolvedProblem).filter_by(user_id=user.id).all()
     source_by_qid: Dict[int, str] = {int(r.frontend_question_id): r.source for r in usp_rows}
+    for (qid,) in (
+        db.query(LeetCodeSubmission.frontend_question_id)
+        .filter(
+            LeetCodeSubmission.user_id == user.id,
+            LeetCodeSubmission.status_code == "AC",
+            LeetCodeSubmission.frontend_question_id.isnot(None),
+        )
+        .all()
+    ):
+        source_by_qid.setdefault(int(qid), "LEETCODE_SUBMISSION_AC")
     for (qid,) in db.query(Attempt.frontend_question_id).filter_by(user_id=user.id, success=True).all():
         source_by_qid.setdefault(int(qid), "PLATFORM_ATTEMPT")
 
     solved_qids = set(source_by_qid.keys())
     leetcode_qids = {
         qid for qid, src in source_by_qid.items()
-        if src in ("LEETCODE_SESSION_SYNC", "LEETCODE_SYNC", "MANUAL_IMPORT")
+        if src in ("LEETCODE_SESSION_SYNC", "LEETCODE_SYNC", "MANUAL_IMPORT", "LEETCODE_SUBMISSION_AC")
     }
     platform_only_qids = solved_qids - leetcode_qids
 
@@ -583,7 +632,12 @@ def get_next_recommendation(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    target_user = resolve_user_flexible(user_id, db) if user_id else user
+    if user_id:
+        target_user = resolve_user_flexible(user_id, db)
+        if target_user.id != user.id:
+            raise HTTPException(status_code=403, detail="Cross-user recommendation access is forbidden.")
+    else:
+        target_user = user
     return recommend_next_problem(user_id=target_user.id, session=db, strategy=strategy)
 
 
@@ -613,7 +667,12 @@ def submit_recommendation_feedback(
     if req.frontend_question_id <= 0:
         raise HTTPException(status_code=400, detail="Question ID must be a positive integer.")
 
-    target_user = resolve_user_flexible(req.user_id, db) if req.user_id else user
+    if req.user_id:
+        target_user = resolve_user_flexible(req.user_id, db)
+        if target_user.id != user.id:
+            raise HTTPException(status_code=403, detail="Cannot submit feedback for another user.")
+    else:
+        target_user = user
     success = req.action in {"solve", "mark_solved"}
 
     try:
@@ -670,6 +729,60 @@ def start_interview_session(
         time_limit_minutes=req.duration_minutes or 45,
         difficulty=req.difficulty or "Medium",
         interview_type=req.interview_type or "DSA",
+        role=req.role or "Software Engineer",
+        session=db,
+    )
+
+
+@app.post("/interviews/{interview_id}/run")
+@app.post("/api/v1/interviews/{interview_id}/run")
+def run_interview_code_endpoint(
+    interview_id: str,
+    req: RunInterviewCodeRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        iid = uuid.UUID(str(interview_id))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid interview_id format.")
+    mock = db.query(MockInterview).filter_by(id=iid).first()
+    if not mock:
+        raise HTTPException(status_code=404, detail="Mock interview not found.")
+    if mock.user_id != user.id:
+        raise HTTPException(status_code=403, detail="You do not own this mock interview session.")
+    return run_interview_code(
+        interview_id=iid,
+        language=req.language,
+        code=req.code,
+        custom_input=req.custom_input,
+        session=db,
+    )
+
+
+@app.post("/interviews/{interview_id}/chat")
+@app.post("/api/v1/interviews/{interview_id}/chat")
+def chat_interview_endpoint(
+    interview_id: str,
+    req: InterviewChatRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        iid = uuid.UUID(str(interview_id))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid interview_id format.")
+    mock = db.query(MockInterview).filter_by(id=iid).first()
+    if not mock:
+        raise HTTPException(status_code=404, detail="Mock interview not found.")
+    if mock.user_id != user.id:
+        raise HTTPException(status_code=403, detail="You do not own this mock interview session.")
+    return generate_socratic_response(
+        interview_id=iid,
+        user_message=(req.message or "").strip(),
+        requested_hint=req.hint_requested,
+        current_code=req.code,
+        language=req.language,
         session=db,
     )
 
@@ -699,7 +812,8 @@ def submit_interview_session(
 
     code = (body or {}).get("submitted_code") or ""
     pseudocode = (body or {}).get("pseudocode") or ""
-    return complete_mock_interview(interview_id=iid, submitted_code=code, pseudocode=pseudocode, session=db)
+    language = (body or {}).get("language") or "Python"
+    return complete_mock_interview(interview_id=iid, submitted_code=code, pseudocode=pseudocode, language=language, session=db)
 
 
 @app.get("/interviews/history")
@@ -707,6 +821,7 @@ def get_interview_history(user: User = Depends(get_current_user), db: Session = 
     interviews = db.query(MockInterview).filter_by(user_id=user.id).order_by(MockInterview.created_at.desc()).all()
     return {
         "user_id": str(user.id),
+        "tenant_id": str(user.tenant_id) if getattr(user, "tenant_id", None) else str(user.id),
         "history": [
             {
                 "interview_id": str(m.id),
@@ -780,7 +895,12 @@ def get_my_roadmap(user: User = Depends(get_current_user), db: Session = Depends
 @app.get("/analytics/me")
 @app.get("/api/v1/analytics/{user_id}")
 def get_analytics(user_id: Optional[str] = None, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    target_user = resolve_user_flexible(user_id, db) if user_id else user
+    if user_id and user_id != "me":
+        target_user = resolve_user_flexible(user_id, db)
+        if target_user.id != user.id:
+            raise HTTPException(status_code=403, detail="Cross-user analytics access is forbidden.")
+    else:
+        target_user = user
 
     skills = (
         db.query(Topic.name, UserSkill.skill_score)
@@ -856,7 +976,7 @@ def get_analytics(user_id: Optional[str] = None, user: User = Depends(get_curren
         "hard_solved": solved_stats["hard_solved"],
         "platform_solved_count": solved_stats["platform_solved_count"],
         "platform_only_solved_count": solved_stats["platform_only_solved_count"],
-        "contest_rating": target_user.contest_rating or 1500,
+        "contest_rating": target_user.contest_rating,
         "current_streak": getattr(target_user, "current_streak", 0) or 0,
         "total_active_days": getattr(target_user, "total_active_days", 0) or 0,
         "last_synced_at": last_synced.isoformat() if last_synced else None,
@@ -919,6 +1039,43 @@ def import_leetcode_solved(
     return import_solved_problems(user=user, identifiers=req.problems, session=db)
 
 
+@app.get("/leetcode/connection")
+@app.get("/api/v1/leetcode/connection")
+def get_leetcode_connection_endpoint(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return get_leetcode_connection_status(user=user, session=db)
+
+
+@app.post("/leetcode/connection")
+@app.post("/api/v1/leetcode/connection")
+def save_leetcode_connection_endpoint(
+    req: LeetCodeConnectionRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        return save_leetcode_connection(
+            user=user,
+            session=db,
+            leetcode_session=req.leetcode_session,
+            csrf_token=req.csrf_token,
+            validate=bool(req.validate_session),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/leetcode/connection")
+@app.delete("/api/v1/leetcode/connection")
+def disconnect_leetcode_connection_endpoint(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return disconnect_leetcode_account(user=user, session=db)
+
+
 @app.post("/leetcode/sync-full")
 @app.post("/api/v1/leetcode/sync-full")
 def sync_full_leetcode_solved(
@@ -926,10 +1083,18 @@ def sync_full_leetcode_solved(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    sess_val = req.leetcode_session
+    csrf_val = req.csrf_token
+    if not sess_val:
+        saved = get_saved_leetcode_credentials(user.id, db)
+        if not saved:
+            raise HTTPException(status_code=400, detail="LEETCODE_SESSION cookie required or connect your LeetCode account in Settings.")
+        sess_val = saved["leetcode_session"]
+        csrf_val = csrf_val or saved.get("csrf_token")
     res = sync_full_solved_with_session(
         user=user,
-        leetcode_session=req.leetcode_session,
-        csrf_token=req.csrf_token,
+        leetcode_session=sess_val,
+        csrf_token=csrf_val,
         session=db,
     )
     if res.get("status") == "error":
@@ -946,11 +1111,19 @@ def ingest_submissions_endpoint(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    sess_val = req.leetcode_session
+    csrf_val = req.csrf_token
+    if not sess_val:
+        saved = get_saved_leetcode_credentials(user.id, db)
+        if saved:
+            sess_val = saved["leetcode_session"]
+            csrf_val = csrf_val or saved.get("csrf_token")
+
     if req.background or req.auto_pipeline:
         trigger_full_pipeline_background(
             user_id=user.id,
-            leetcode_session=req.leetcode_session,
-            csrf_token=req.csrf_token,
+            leetcode_session=sess_val,
+            csrf_token=csrf_val,
             resume_job_id=req.resume_job_id,
             max_pages=max(1, min(500, req.max_pages or 500)),
         )
@@ -963,8 +1136,8 @@ def ingest_submissions_endpoint(
     return ingest_leetcode_submissions(
         user=user,
         session=db,
-        leetcode_session=req.leetcode_session,
-        csrf_token=req.csrf_token,
+        leetcode_session=sess_val,
+        csrf_token=csrf_val,
         resume_job_id=req.resume_job_id,
         max_pages=max(1, min(500, req.max_pages or 500)),
     )
@@ -977,20 +1150,29 @@ async def fetch_submission_codes_endpoint(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    sess_val = req.leetcode_session
+    csrf_val = req.csrf_token
+    if not sess_val:
+        saved = get_saved_leetcode_credentials(user.id, db)
+        if not saved:
+            raise HTTPException(status_code=400, detail="LEETCODE_SESSION cookie required or connect your LeetCode account in Settings.")
+        sess_val = saved["leetcode_session"]
+        csrf_val = csrf_val or saved.get("csrf_token")
+
     if req.fetch_all:
         return await retrieve_all_pending_codes_async(
             user=user,
             session=db,
-            leetcode_session=req.leetcode_session,
-            csrf_token=req.csrf_token,
+            leetcode_session=sess_val,
+            csrf_token=csrf_val,
             batch_size=max(1, min(100, req.batch_limit or 40)),
         )
 
     return await retrieve_submission_codes_async(
         user=user,
         session=db,
-        leetcode_session=req.leetcode_session,
-        csrf_token=req.csrf_token,
+        leetcode_session=sess_val,
+        csrf_token=csrf_val,
         batch_limit=max(1, min(100, req.batch_limit or 40)),
         include_failed=bool(req.include_failed),
     )
@@ -1162,6 +1344,16 @@ def get_user_sync_audit(
         row[0] for row in db.query(UserSolvedProblem.frontend_question_id).filter_by(user_id=user.id).all()
     }
     solved_ids.update(
+        row[0]
+        for row in db.query(LeetCodeSubmission.frontend_question_id)
+        .filter(
+            LeetCodeSubmission.user_id == user.id,
+            LeetCodeSubmission.status_code == "AC",
+            LeetCodeSubmission.frontend_question_id.isnot(None),
+        )
+        .all()
+    )
+    solved_ids.update(
         row[0] for row in db.query(Attempt.frontend_question_id).filter_by(user_id=user.id, success=True).all()
     )
     catalog_ids = {row[0] for row in db.query(Problem.frontend_question_id).all()}
@@ -1172,6 +1364,7 @@ def get_user_sync_audit(
 
     return {
         "user_id": str(user.id),
+        "tenant_id": str(user.tenant_id) if getattr(user, "tenant_id", None) else str(user.id),
         "leetcode_handle": user.leetcode_handle,
         "leetcode_reported_total_solved": user.total_solved or 0,
         "total_catalog_problems": total_catalog_problems,
@@ -1207,6 +1400,8 @@ async def websocket_interview_endpoint(websocket: WebSocket, interview_id: str):
             data = await websocket.receive_json()
             user_msg = (data.get("message") or data.get("message_text") or "").strip()
             hint_req = data.get("hint_requested", None)
+            current_code = data.get("code", None)
+            language = data.get("language", None)
 
             if not user_msg and not hint_req:
                 continue
@@ -1215,6 +1410,8 @@ async def websocket_interview_endpoint(websocket: WebSocket, interview_id: str):
                 interview_id=iid,
                 user_message=user_msg,
                 requested_hint=str(hint_req) if hint_req else None,
+                current_code=current_code,
+                language=language,
                 session=db,
             )
 

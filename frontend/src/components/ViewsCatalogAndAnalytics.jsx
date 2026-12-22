@@ -15,6 +15,7 @@ import {
   YAxis,
   CartesianGrid,
   Tooltip,
+  Legend,
 } from 'recharts';
 import {
   Target,
@@ -285,6 +286,9 @@ export function AnalyticsView({ theme, analytics, aiReport, interviewHistory }) 
   const profile = aiReport?.learning_profile;
   const trendData = profile?.improvement_trend || [];
   const diffPerf = profile?.difficulty_performance;
+  const statusBreakdown = aiReport?.ingestion_and_code?.status_breakdown || {};
+  const verdictData = Object.entries(statusBreakdown).map(([status, count]) => ({ status, count }));
+  const topStruggles = profile?.problem_performance_top_struggles || [];
 
   const diffChartData = ['Easy', 'Medium', 'Hard'].map((d) => {
     const sub = diffPerf?.[d];
@@ -359,6 +363,7 @@ export function AnalyticsView({ theme, analytics, aiReport, interviewHistory }) 
                   />
                   <Area type="monotone" dataKey="attempts" name="Total Attempts" stroke="#6366f1" strokeWidth={2} fill="url(#gradAttempts)" />
                   <Area type="monotone" dataKey="ac" name="Accepted (AC)" stroke="#10b981" strokeWidth={2} fill="url(#gradAc)" />
+                  <Legend wrapperStyle={{ fontSize: '12px' }} />
                 </AreaChart>
               </ResponsiveContainer>
             </div>
@@ -383,6 +388,7 @@ export function AnalyticsView({ theme, analytics, aiReport, interviewHistory }) 
                 />
                 <Bar dataKey="leetcode_attempts" name="LC Attempts" fill="#6366f1" radius={[5, 5, 0, 0]} />
                 <Bar dataKey="leetcode_ac" name="LC Accepted" fill="#10b981" radius={[5, 5, 0, 0]} />
+                <Legend wrapperStyle={{ fontSize: '12px' }} />
               </BarChart>
             </ResponsiveContainer>
           </div>
@@ -443,6 +449,49 @@ export function AnalyticsView({ theme, analytics, aiReport, interviewHistory }) 
           </div>
         </div>
       </div>
+
+      {/* Verdict Distribution & Top Struggled Problems */}
+      {(verdictData.length > 0 || topStruggles.length > 0) && (
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))', gap: '1.25rem' }}>
+          <div className="saas-card" style={{ padding: '1.45rem' }}>
+            <SectionHeader icon={BarChart3} iconColor="#8b5cf6" title="Submission Verdict Distribution" subtitle="AC, WA, TLE, RE & CE breakdown across ingested history" />
+            <div style={{ width: '100%', height: '220px' }}>
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={verdictData}>
+                  <CartesianGrid strokeDasharray="3 3" stroke={tokens.gridStroke} />
+                  <XAxis dataKey="status" stroke={tokens.textSecondary} fontSize={12} />
+                  <YAxis stroke={tokens.textSecondary} fontSize={12} />
+                  <Tooltip
+                    contentStyle={{
+                      background: tokens.tooltipBg,
+                      border: `1px solid ${tokens.tooltipBorder}`,
+                      borderRadius: '0.6rem',
+                      color: tokens.textPrimary,
+                    }}
+                  />
+                  <Bar dataKey="count" name="Submissions" fill="#8b5cf6" radius={[5, 5, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          </div>
+
+          <div className="saas-card" style={{ padding: '1.45rem' }}>
+            <SectionHeader icon={AlertCircle} iconColor="#ef4444" title="Most Challenging Problems" subtitle="Problems with highest WA / TLE retry counts" />
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+              {topStruggles.slice(0, 6).map((p, idx) => (
+                <div key={idx} className="saas-subcard" style={{ padding: '0.6rem 0.85rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.82rem' }}>
+                  <span>
+                    <strong>#{p.problem_id || '—'} {p.title}</strong> · <span style={{ color: getDiffStyle(p.difficulty).text }}>{p.difficulty}</span>
+                  </span>
+                  <span className="font-mono" style={{ fontSize: '0.75rem', color: '#f59e0b', fontWeight: 700 }}>
+                    {p.ac_count} AC / {p.wa_count} WA / {p.tle_count} TLE
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Recent Attempts, Mock Interview History & Top Struggles */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))', gap: '1.25rem' }}>

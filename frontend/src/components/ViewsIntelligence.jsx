@@ -36,6 +36,7 @@ export function CodeAnalysisView({
   onRefresh,
 }) {
   const tokens = getThemeTokens(theme);
+  const [tierFilter, setTierFilter] = useState('all');
   const summary = aiReport?.learning_profile?.code_analysis_summary;
   const ing = aiReport?.ingestion_and_code;
   const tiers = summary?.complexity_tiers || { optimal: 0, acceptable: 0, inefficient: 0 };
@@ -47,7 +48,9 @@ export function CodeAnalysisView({
     { name: 'Inefficient', value: tiers.inefficient || 0, color: '#ef4444' },
   ];
 
-  const recentFindings = summary?.recent_findings || [];
+  const recentFindings = (summary?.recent_findings || []).filter(
+    (f) => tierFilter === 'all' || f.complexity_tier === tierFilter
+  );
 
   return (
     <motion.div
@@ -111,7 +114,7 @@ export function CodeAnalysisView({
           />
           <MetricTile
             label="Analysis Coverage"
-            value={`${ing?.code_analysis?.coverage_pct ?? 0}%`}
+            value={`${ing?.analysis?.coverage_percentage ?? ing?.code_analysis?.coverage_pct ?? 0}%`}
             sub={`of ${summary?.total_submissions ?? 0} total`}
             icon={CheckCircle}
             accent="#10b981"
@@ -239,6 +242,29 @@ export function CodeAnalysisView({
           iconColor="#10b981"
           title="Recent Code Findings & Evidence"
           subtitle="Line-level static/AST observations linked to submission IDs"
+          actions={
+            <div style={{ display: 'flex', gap: '0.35rem' }}>
+              {['all', 'optimal', 'acceptable', 'inefficient'].map((tf) => (
+                <button
+                  key={tf}
+                  onClick={() => setTierFilter(tf)}
+                  style={{
+                    padding: '0.3rem 0.65rem',
+                    borderRadius: '0.45rem',
+                    border: '1px solid var(--border-subtle)',
+                    background: tierFilter === tf ? 'var(--accent-primary)' : 'var(--bg-subcard)',
+                    color: tierFilter === tf ? '#fff' : tokens.textSecondary,
+                    fontSize: '0.75rem',
+                    fontWeight: 600,
+                    textTransform: 'capitalize',
+                    cursor: 'pointer',
+                  }}
+                >
+                  {tf}
+                </button>
+              ))}
+            </div>
+          }
         />
         {recentFindings.length === 0 ? (
           <EmptyState icon={Terminal} title="No findings available" description="Run AI Analysis after retrieving submission source code to inspect line-level evidence." />
@@ -259,6 +285,11 @@ export function CodeAnalysisView({
                       <span className="font-mono" style={{ fontSize: '0.75rem', color: tokens.textSecondary }}>
                         Time: {f.time_complexity} · Space: {f.space_complexity}
                       </span>
+                      {f.analysis_engine && (
+                        <span className="font-mono" style={{ fontSize: '0.7rem', padding: '0.12rem 0.45rem', borderRadius: '0.35rem', background: 'rgba(99, 102, 241, 0.14)', color: tokens.accent }}>
+                          {f.analysis_engine} {f.confidence_score != null ? `(${Math.round(f.confidence_score * 100)}%)` : ''}
+                        </span>
+                      )}
                     </div>
                     <span className="font-mono" style={{ fontSize: '0.76rem', color: tokens.accentEmerald, fontWeight: 700 }}>
                       Quality: {Math.round((f.code_quality_score || 0) * 100)}%
@@ -351,7 +382,7 @@ export function RevisionCenterView({
             {rev.difficulty}
           </span>
         </div>
-        <div style={{ fontSize: '0.8rem', color: tokens.textSecondary, marginTop: '0.3rem' }}>{rev.reason}</div>
+        <div style={{ fontSize: '0.8rem', color: tokens.textSecondary, marginTop: '0.3rem' }}>{(rev.reason || '').replace(/Â·/g, '·')}</div>
         <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap', marginTop: '0.45rem', fontSize: '0.73rem', color: tokens.textMuted }} className="font-mono">
           <span>Interval: {rev.interval_days}d</span>
           <span>Ease: {rev.ease_factor}</span>
@@ -453,7 +484,10 @@ export function AiLabView({
   pipelineBusy,
   aiActionMsg,
   aiLabCookie,
+  lcConnection,
   onChangeCookie,
+  onSaveConnection,
+  onDisconnect,
   onRunIngestion,
   onFetchCode,
   onRunAnalysis,
@@ -549,9 +583,33 @@ export function AiLabView({
           </button>
         </form>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.76rem', color: tokens.textMuted, marginBottom: aiActionMsg || ing ? '0.9rem' : 0 }}>
-          <ShieldCheck size={14} color="#10b981" />
-          Session cookies are transmitted only for active requests and are never persisted or logged.
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem', marginBottom: '0.85rem' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.79rem', color: lcConnection?.connected ? '#10b981' : tokens.textMuted, fontWeight: 600 }}>
+            <ShieldCheck size={15} color={lcConnection?.connected ? '#10b981' : '#94a3b8'} />
+            {lcConnection?.connected
+              ? `LeetCode Session Connected (Encrypted at rest) — 1-click sync ready`
+              : 'Public stats sync without a cookie; full submission history & code require a one-time LEETCODE_SESSION connection.'}
+          </div>
+          <div style={{ display: 'flex', gap: '0.45rem' }}>
+            {!lcConnection?.connected ? (
+              <button
+                type="button"
+                onClick={onSaveConnection}
+                disabled={aiLoading || !aiLabCookie.trim()}
+                style={{ background: 'rgba(16, 185, 129, 0.14)', border: '1px solid rgba(16, 185, 129, 0.4)', color: '#10b981', padding: '0.32rem 0.75rem', borderRadius: '0.45rem', fontSize: '0.76rem', fontWeight: 700, cursor: 'pointer' }}
+              >
+                Connect &amp; Save Encrypted
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onDisconnect}
+                style={{ background: 'rgba(239, 68, 68, 0.12)', border: '1px solid rgba(239, 68, 68, 0.35)', color: '#ef4444', padding: '0.32rem 0.75rem', borderRadius: '0.45rem', fontSize: '0.76rem', fontWeight: 700, cursor: 'pointer' }}
+              >
+                Disconnect Session
+              </button>
+            )}
+          </div>
         </div>
 
         {aiActionMsg && (
@@ -564,22 +622,22 @@ export function AiLabView({
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(185px, 1fr))', gap: '0.9rem' }}>
             <MetricTile
               label="1. Ingested Submissions"
-              value={ing.total_submissions ?? ing.total_submissions_stored ?? 0}
-              sub={`${ing.distinct_problems_attempted ?? 0} problems (${ing.distinct_problems_solved ?? 0} AC)`}
+              value={ing.total_submissions_stored ?? ing.total_submissions ?? 0}
+              sub={`${ing.distinct_problems_attempted ?? 0} problems (${ing.distinct_ac_problems ?? ing.distinct_problems_solved ?? 0} AC)`}
               icon={Terminal}
               accent="#6366f1"
             />
             <MetricTile
               label="2. Code Retrieval"
-              value={ing.code_retrieval?.retrieved ?? 0}
+              value={ing.code_retrieval?.success ?? ing.code_retrieval?.retrieved ?? 0}
               sub={`Pending: ${ing.code_retrieval?.pending ?? 0} | Failed: ${ing.code_retrieval?.failed ?? 0}`}
               icon={Code2}
               accent="#0ea5e9"
             />
             <MetricTile
               label="3. AI Code Analysis"
-              value={ing.code_analysis?.analyzed_submissions ?? 0}
-              sub={`Coverage: ${ing.code_analysis?.coverage_pct ?? 0}% | Inefficient: ${ing.code_analysis?.inefficient_count ?? 0}`}
+              value={ing.analysis?.done ?? ing.code_analysis?.analyzed_submissions ?? 0}
+              sub={`Coverage: ${ing.analysis?.coverage_percentage ?? ing.code_analysis?.coverage_pct ?? 0}% | Inefficient: ${profile?.code_analysis_summary?.complexity_tiers?.inefficient ?? ing.code_analysis?.inefficient_count ?? 0}`}
               icon={Sparkles}
               accent="#8b5cf6"
             />
@@ -588,7 +646,7 @@ export function AiLabView({
               value={(ing.latest_sync_job?.status || 'idle').toUpperCase()}
               sub={`Pages fetched: ${ing.latest_sync_job?.pages_fetched ?? 0}`}
               icon={Cpu}
-              accent={ing.latest_sync_job?.status === 'completed' ? '#10b981' : '#f59e0b'}
+              accent={(ing.latest_sync_job?.status || '').toUpperCase() === 'COMPLETED' ? '#10b981' : '#f59e0b'}
             />
           </div>
         )}
@@ -629,7 +687,7 @@ export function AiLabView({
                 <div key={rev.problem_id} className="saas-subcard" style={{ padding: '0.75rem 0.9rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem' }}>
                   <div style={{ minWidth: 0 }}>
                     <strong style={{ fontSize: '0.86rem', color: tokens.textPrimary }}>#{rev.problem_id} {rev.title}</strong>
-                    <div style={{ fontSize: '0.73rem', color: tokens.textSecondary }}>{rev.reason} (Interval: {rev.interval_days}d)</div>
+                    <div style={{ fontSize: '0.73rem', color: tokens.textSecondary }}>{(rev.reason || '').replace(/Â·/g, '·')} (Interval: {rev.interval_days}d)</div>
                   </div>
                   <div style={{ display: 'flex', gap: '0.35rem', flexShrink: 0 }}>
                     <button

@@ -111,7 +111,7 @@ def generate_personalized_roadmap(user: User, session: Session) -> Dict[str, Any
         "easy_solved": easy_solved,
         "medium_solved": medium_solved,
         "hard_solved": hard_solved,
-        "contest_rating": user.contest_rating or 1500,
+        "contest_rating": user.contest_rating,
         "strongest_domains": strong_topics[:4],
     }
 

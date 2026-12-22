@@ -12,6 +12,7 @@ from backend.db.models import (
     UserSkill,
     Attempt,
     BanditParam,
+    UserBanditParam,
     UserSolvedProblem,
     DifficultyLevel,
 )
@@ -171,8 +172,8 @@ def record_problem_attempt(
         us.skill_score = float(max(0.05, min(0.98, us.skill_score + delta)))
         us.last_practiced_at = now
 
-    # 7. Retrieve Bandit Params for this problem arm
-    bp = session.query(BanditParam).filter_by(arm_id=frontend_question_id).first()
+    # 7. Retrieve Per-User Bandit Params for this problem arm (isolated per user)
+    bp = session.query(UserBanditParam).filter_by(user_id=user.id, arm_id=frontend_question_id).first()
     if not bp:
         A_orig = np.eye(8, dtype=np.float64)
         b_orig = np.zeros((8, 1), dtype=np.float64)
@@ -191,7 +192,8 @@ def record_problem_attempt(
     )
 
     if not bp:
-        bp = BanditParam(
+        bp = UserBanditParam(
+            user_id=user.id,
             arm_id=frontend_question_id,
             matrix_a=updated_A.tolist(),
             vector_b=updated_b.tolist(),
